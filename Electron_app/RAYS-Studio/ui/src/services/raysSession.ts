@@ -44,6 +44,15 @@ export type ProviderConfig = {
 export type PromptMode = "agent" | "code" | "chat";
 export type ApprovalRequest = { id: string; message: string };
 export type ThinkingPhase = "hidden" | "active" | "streaming" | "done";
+export type SlashCommandInfo = {
+  name: string;
+  description: string;
+  usage: string;
+  team: string;
+  hasArgs: boolean;
+  supportsGui: boolean;
+  builtin?: boolean;
+};
 
 export type SessionState = {
   sessionId: string | null;
@@ -66,6 +75,7 @@ export type SessionState = {
   thinkingPhase: ThinkingPhase;
   thinkingText: string;
   turns: AgentTurn[];
+  slashCommands?: SlashCommandInfo[];
 };
 
 type Subscriber = (state: SessionState) => void;
@@ -91,6 +101,7 @@ const initialState: SessionState = {
   thinkingPhase: "hidden",
   thinkingText: "",
   turns: [],
+  slashCommands: [],
 };
 
 class RAYSSessionStore {
@@ -364,6 +375,7 @@ class RAYSSessionStore {
       this.setState({ connected: true });
       this.sendCommand("ping");
       this.sendCommand("refresh_tree");
+      this.sendCommand("list_commands");
     };
     ws.onclose = () => {
       if (gen !== this.wsGeneration) return;
@@ -402,6 +414,14 @@ class RAYSSessionStore {
           fileTree: payload.nodes || this.state.fileTree,
           workspaceRoot: payload.rootPath || this.state.workspaceRoot,
         });
+        return;
+      }
+
+      if (eventType === "commands_list") {
+        const items = Array.isArray(payload.commands)
+          ? (payload.commands as SlashCommandInfo[])
+          : [];
+        this.setState({ slashCommands: items });
         return;
       }
 

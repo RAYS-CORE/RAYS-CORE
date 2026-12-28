@@ -29,6 +29,7 @@ import { VoiceActivity, VoiceLevelBars } from "@/components/agent/hermes/VoiceAc
 import { voiceEngine } from "@/services/voiceService";
 import type { AgentTurn, ActivityItem } from "@/services/agentActivity";
 import type { PromptMode } from "@/services/raysSession";
+import { SlashCommandMenu } from "@/components/agent/SlashCommandMenu";
 
 type AgentChatProps = {
   turns: AgentTurn[];
@@ -625,6 +626,7 @@ export function AgentChat({
             />
 
             {/* Main Textarea */}
+            <SlashCommandMenu input={input} onSelect={setInput} inputRef={textareaRef} />
             <textarea
               ref={textareaRef}
               value={input}

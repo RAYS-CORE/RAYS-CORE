@@ -197,6 +197,14 @@ class GUIBridgeRuntime:
         )
         self.shell.start()
         self._ready = True
+        try:
+            from rays_core.commands import list_commands_metadata
+            self.bus.emit(
+                "commands_list",
+                {"commands": list_commands_metadata(gui_only=True)},
+            )
+        except Exception:
+            pass
 
     def emit_restored_chat_history(self) -> None:
         if self.rays is None:
@@ -517,6 +525,14 @@ class GUIBridgeRuntime:
                 return arg or None, "chat"
             if cmd == "/mcp":
                 return None, "mcp"
+            if cmd == "/":
+                return text, "container_command"
+            try:
+                from rays_core.commands import has_command
+                if has_command(cmd, gui_only=True):
+                    return text, "container_command"
+            except Exception:
+                pass
         normalized = mode if mode in {"agent", "code", "chat"} else "agent"
         if normalized == "run":
             normalized = "code"
@@ -554,6 +570,26 @@ class GUIBridgeRuntime:
                     self._busy = False
 
             threading.Thread(target=mcp_worker, daemon=True).start()
+            return
+
+        if resolved_mode == "container_command":
+            def container_cmd_worker() -> None:
+                self._busy = True
+                try:
+                    self.bus.emit("session_status", {"status": "running"})
+                    from rays_core.commands import dispatch_gui_command
+                    title, content = dispatch_gui_command(resolved_prompt or "", self.rays)
+                    self.bus.emit(
+                        "chat_message",
+                        {"role": "agent", "title": title, "content": strip_ansi(content)},
+                    )
+                except Exception as exc:
+                    self.bus.emit("error", {"level": "error", "message": str(exc)})
+                finally:
+                    self.bus.emit("session_status", {"status": "idle"})
+                    self._busy = False
+
+            threading.Thread(target=container_cmd_worker, daemon=True).start()
             return
 
         if not resolved_prompt:
@@ -917,6 +953,17 @@ async def run_server(
                     runtime.execute_terminal_input(payload.get("input", ""))
                 elif command == "list_skills":
                     runtime.list_skills()
+                elif command == "list_commands":
+                    try:
+                        from rays_core.commands import list_commands_metadata
+                        await websocket.send(json.dumps({
+                            "type": "commands_list",
+                            "sessionId": bus.session_id,
+                            "timestamp": time.time(),
+                            "payload": {"commands": list_commands_metadata(gui_only=True)},
+                        }))
+                    except Exception:
+                        pass
                 elif command == "cancel_current_task":
                     runtime.cancel_current_task()
         except (websockets.exceptions.ConnectionClosed, websockets.exceptions.ConnectionClosedError, websockets.exceptions.ConnectionClosedOK):

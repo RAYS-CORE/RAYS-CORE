@@ -1338,6 +1338,15 @@ def main():
         import time as _time
         rays_ui._SESSION_START_TIME = _time.time()
         rays_ui.status_set_model(current_model)
+        try:
+            from rays_core.commands import list_commands as _list_container_commands
+            _existing_slash_cmds = {entry[0].split()[0].lower() for entry in rays_ui.SLASH_COMMANDS}
+            for _spec in _list_container_commands(gui_only=False):
+                if _spec.name not in _existing_slash_cmds:
+                    rays_ui.SLASH_COMMANDS.append((_spec.usage or _spec.name, _spec.description))
+                    _existing_slash_cmds.add(_spec.name)
+        except Exception:
+            pass
 
         # ─── Interactive Loop ───────────────────────────────────
         first_run = True
@@ -1558,6 +1567,16 @@ def main():
                                 rays_ui.status_set_agent_running(False)
                         else:
                             rays_ui.print_info("No command heard — type or try again.")
+                        continue
+
+                    elif cmd == '/':
+                        rays_ui.print_help()
+                        continue
+
+                    elif __import__("rays_core.commands", fromlist=["has_command"]).has_command(cmd):
+                        from rays_core.commands import dispatch_cli_command
+                        _cmd_title, _cmd_output = dispatch_cli_command(cmd, cmd_arg, user_input, rays)
+                        rays_ui.print_box(_cmd_title, _cmd_output, rays_ui.C_VIOLET, max_lines=40)
                         continue
 
                     else:
