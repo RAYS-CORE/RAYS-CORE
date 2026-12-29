@@ -1654,6 +1654,7 @@ def print_help():
         ("/mode ask",      "Switch to ask-permission execution"),
         ("/done",          "Submit a multi-line paste"),
         ("/git",           "Summarize current git changes"),
+        ("/init [--force]", "Scan repo and generate RAYS.md rule file"),
         ("/clear",         "Clear the screen"),
     ]
     for cmd, desc in commands:

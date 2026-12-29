@@ -4,6 +4,7 @@ from .chroma_client import persistent_client
 import copy
 from pathlib import Path
 from .ai_client import AIClient
+from .chat_context_pipeline import format_rule_context
 from . import rays_ui
 
 class Planner:
@@ -60,6 +61,8 @@ class Planner:
             if symbol.get('context_tags'):
                 symbols_text += f"\nContext:\n{symbol['context_tags']}\n"
         
+        _rule_name, rule_context = format_rule_context(self.codebase_root)
+
         attempt = 0
         while attempt < max_attempts:
             attempt += 1
@@ -77,6 +80,8 @@ class Planner:
                 max_lines_to_edit=approved_permissions['max_lines_to_edit'],
                 affected_symbols_code=symbols_text
             )
+            if rule_context:
+                prompt = f"{rule_context}{prompt}"
             
             system_prompt = self.config['task_analysis_prompts']['system_instructions']
             
