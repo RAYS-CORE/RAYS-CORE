@@ -1165,23 +1165,31 @@ def main():
                             continue
                         leaks = helper.find_leaks(diff)
                         if leaks:
-                            rays_ui.print_error("POSSIBLE SECRET LEAK: " + ", ".join(leaks))      
+                            rays_ui.print_error("POSSIBLE SECRET LEAK: " + ", ".join(leaks))
                             if input("Type 'yes' to commit anyway: ").strip() != "yes":
+                                rays_ui.print_warning("Commit cancelled. Your files are still staged.")
                                 continue
                         message = cmd_arg.strip()
-                        if not message and not leaks:
-                                    message = rays.ai_client.generate_text(
-                                    "Write a one-line git commmit message for this diff. "
-                                    "Reply with the message only.\n\n" + diff[:500]
-                                    ).strip()
+                        if not message and not leaks:  # never send secrets to the AI
+                            rays_ui.print_info("Drafting a commit message...", force=True)
+                            try:
+                                message = rays.ai_client.generate_text(
+                                    "Write a one-line git commit message for this diff. "
+                                    "Reply with the message only.\n\n" + diff[:8000]
+                                ).strip()
+                            except Exception as e:
+                                rays_ui.print_error(f"Could not draft a message: {e}")
+                                continue
                         if not message:
-                            rays_ui.print_warning("Usage: /commit <message")
+                            rays_ui.print_warning("No commit message. Usage: /commit <message>")
                             continue
                         if rays_ui.ask_approval(f"Commit with message: {message}?"):
                             try:
                                 rays_ui.print_box("Commit", helper.git("commit", "-m", message), rays_ui.C_VIOLET)
                             except Exception as e:
                                 rays_ui.print_error(getattr(e, "stderr", "") or str(e))
+                        else:
+                            rays_ui.print_warning("Commit cancelled. Your files are still staged.")
                         continue
 
                     elif cmd == '/mcp':
