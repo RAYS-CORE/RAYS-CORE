@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import subprocess
+import re
 import sys
 from pathlib import Path
 
@@ -29,6 +30,23 @@ class GitStatusSummarizer:
             return f"Error running git status: {e}"
         except Exception as e:
             return f"Unexpected error: {e}"
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=self.codebase_root, capture_output=True,
+            encoding="utf-8", errors="replace", check=True
+        ).stdout.strip()
+
+    def find_leaks(self, diff: str) -> list:
+        leaks = []
+        for name in self.git("diff", "--cached", "--name-only", "--diff-filter=d").splitlines():
+            base = Path(name).name
+            if base.startswith(".env") and not base.endswith(".example"):
+                leaks.append(name)
+        added = "\n".join(l for l in diff.splitlines() if l.startswith("+"))
+        if re.search(r"\bsk-[A-Za-z0-9_-]{20,}|\bAIza[A-Za-z0-9_-]{30,}", added):
+            leaks.append("API key in staged changes")
+        return leaks
 
     def summarize(self) -> str:
         """Get git status and return an AI-generated summary."""

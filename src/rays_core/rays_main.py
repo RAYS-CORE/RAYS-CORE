@@ -1157,6 +1157,33 @@ def main():
                         rays_ui.print_box("Git Change Summary", summary, rays_ui.C_VIOLET)
                         continue
 
+                    elif cmd == '/commit':
+                        helper = GitStatusSummarizer(rays.codebase_root, rays.ai_client, rays.config)
+                        diff = helper.git("diff", "--cached")
+                        if not diff:
+                            rays_ui.print_warning("Nothing staged. Run git add first.")
+                            continue
+                        leaks = helper.find_leaks(diff)
+                        if leaks:
+                            rays_ui.print_error("POSSIBLE SECRET LEAK: " + ", ".join(leaks))      
+                            if input("Type 'yes' to commit anyway: ").strip() != "yes":
+                                continue
+                        message = cmd_arg.strip()
+                        if not message and not leaks:
+                                    message = rays.ai_client.generate_text(
+                                    "Write a one-line git commmit message for this diff. "
+                                    "Reply with the message only.\n\n" + diff[:500]
+                                    ).strip()
+                        if not message:
+                            rays_ui.print_warning("Usage: /commit <message")
+                            continue
+                        if rays_ui.ask_approval(f"Commit with message: {message}?"):
+                            try:
+                                rays_ui.print_box("Commit", helper.git("commit", "-m", message), rays_ui.C_VIOLET)
+                            except Exception as e:
+                                rays_ui.print_error(getattr(e, "stderr", "") or str(e))
+                        continue
+
                     elif cmd == '/mcp':
                         status = rays.agent_orchestrator.list_mcp_status()
                         rays_ui.print_box("MCP Status", status, rays_ui.C_VIOLET)
