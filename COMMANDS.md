@@ -23,6 +23,7 @@ rays --conversation_id <id>       # Resume or name a specific conversation sessi
 | `/mode auto`        | Switch to autonomous execution (no confirmations)    |
 | `/mode ask`         | Switch to ask-permission mode for terminal commands  |
 | `/clear`            | Clear the terminal screen                            |
+| `/commit <message>` | Check for secrets, then commit after your approval   |
 | `/done`             | Submit a multi-line paste                            |
 
 ## Execution Modes
