@@ -31,7 +31,7 @@ from .memory import MemoryManager
 from .new_codebase_generator import NewCodebaseGenerator
 from .git_status_summarizer import GitStatusSummarizer
 from .affected_symbols_skeleton_fill import AffectedSymbolsSkeletonFiller
-from .chat_context_pipeline import ChatContextPipeline
+from .chat_context_pipeline import ChatContextPipeline, write_rays_md
 from .config_locator import resolve_config_path
 from .skills_orchestrator import SkillsOrchestrator
 from .mcp_manager import MCPManager
@@ -1151,6 +1151,22 @@ def main():
                         _save_results(results, cmd_arg.strip(), rays_dir)
                         continue
                     
+                    elif cmd == '/init':
+                        force_init = cmd_arg.strip().lower() in ('--force', '-f', 'force')
+                        result = write_rays_md(rays.codebase_root, force=force_init)
+                        if result['created'] or result['updated']:
+                            verb = "Updated" if result['updated'] else "Created"
+                            msg = f"{verb} {result['path']} ({result['line_count']} lines)."
+                            if result['existing_agents_md']:
+                                msg += "\nNote: AGENTS.md also exists; RAYS.md takes priority on load."
+                        else:
+                            msg = (
+                                f"RAYS.md already exists at {result['path']} ({result['line_count']} lines).\n"
+                                "Run /init --force to regenerate it."
+                            )
+                        rays_ui.print_box("Project Init (/init)", msg, rays_ui.C_VIOLET)
+                        continue
+
                     elif cmd == '/git':
                         summarizer = GitStatusSummarizer(rays.codebase_root, rays.ai_client, rays.config)
                         summary = summarizer.summarize()

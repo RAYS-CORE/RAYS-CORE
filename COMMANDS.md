@@ -24,6 +24,7 @@ rays --conversation_id <id>       # Resume or name a specific conversation sessi
 | `/mode ask`         | Switch to ask-permission mode for terminal commands  |
 | `/clear`            | Clear the terminal screen                            |
 | `/done`             | Submit a multi-line paste                            |
+| `/init [--force]`   | Scan repo and generate `RAYS.md` rule file (< 200 lines); auto-loaded with fallback to `AGENTS.md` |
 
 ## Execution Modes
 
