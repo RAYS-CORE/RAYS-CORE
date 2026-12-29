@@ -1654,6 +1654,7 @@ def print_help():
         ("/mode ask",      "Switch to ask-permission execution"),
         ("/done",          "Submit a multi-line paste"),
         ("/git",           "Summarize current git changes"),
+        ("/commit <message>", "Check for secrets, then commit after your approval"),
         ("/clear",         "Clear the screen"),
     ]
     for cmd, desc in commands:
