@@ -14,8 +14,10 @@ from typing import Any, Dict, List
 
 from . import rays_ui
 from .ai_client import AIClient
+from .execution_context import RECENT_CHAT_TURNS, summarize_chat_history
 from .file_skeleton import FileSkeletonGenerator
 from .symbol_detection import SymbolDetector
+from .workspace_paths import resolve_workspace_path
 
 
 class ChatContextPipeline:
@@ -35,6 +37,53 @@ class ChatContextPipeline:
         self.symbol_detector = symbol_detector
         self.config = config
         self.skeleton_generator = FileSkeletonGenerator(codebase_root, rays_dir)
+        self.turns: list[tuple[str, list[str]]] = []
+        self.summary = ""
+        self.pinned_files: list[str] = []
+        self.context_chars = {"Request and memory": 0, "Files and rules": 0, "Symbol chunks": 0}
+
+    def _context_report(self) -> str:
+        system = self.config.get("task_analysis_prompts", {}).get("system_instructions") or ""
+        sizes = dict(self.context_chars, System=len(system), Summary=len(self.summary))
+        sizes["Verbatim turns"] = len("\n\n".join(text for text, _ in self.turns))
+        tokens = {label: (size + 3) // 4 for label, size in sizes.items()}
+        used, budget = sum(tokens.values()), self.ai_client.num_ctx
+        lines = ["Estimated tokens (retained chat + latest retrieval, ~4 characters/token)"]
+        lines.extend(f"{label}: {count:,}" for label, count in tokens.items())
+        lines.extend([f"Used: {used:,} / {budget:,}", f"Free: {max(0, budget - used):,} tokens"])
+        return "\n".join(lines)
+
+    def _compact(self, focus: str) -> str:
+        older, recent = self.turns[:-RECENT_CHAT_TURNS], self.turns[-RECENT_CHAT_TURNS:]
+        summary, keys = self.summary, self.pinned_files
+        if older:
+            history = "\n\n".join(filter(None, [summary, *(text for text, _ in older)]))
+            paths = sorted(set(keys).union(*(files for _, files in self.turns)))
+            try:
+                summary, keys = summarize_chat_history(self.ai_client, history, focus, paths)
+            except Exception as exc:
+                return f"Compaction failed. Original turns kept. {exc}"
+            if len(summary) >= len(history):
+                return "Summary would not shorten the conversation. Original turns kept."
+
+        rules = ["AGENTS.md"] if (self.codebase_root / "AGENTS.md").is_file() else []
+        rules_dir = self.codebase_root / ".agents" / "rules"
+        rules.extend(str(p.relative_to(self.codebase_root)) for p in sorted(rules_dir.glob("*.md")))
+        recent_paths = [path for _, files in recent for path in files]
+        paths = list(dict.fromkeys(rules + keys + recent_paths))
+        loaded = self._load_file_contents(paths)
+        names = [file["file_path"] for file in loaded]
+        self.summary, self.turns, self.pinned_files = summary, recent, paths
+        self.context_chars = {
+            "Request and memory": 0, "Files and rules": len(self._format_file_context(loaded)),
+            "Symbol chunks": 0,
+        }
+        missing = [path for path in paths if path not in names]
+        status = f"Older turns compacted: {len(older)}. Kept {len(recent)} verbatim."
+        status += f" Reloaded: {', '.join(names) or 'none'}."
+        if missing:
+            status += f" Unavailable: {', '.join(missing)}."
+        return status
 
     def _select_relevant_files_from_skeletons(
         self, augmented_prompt: str, analysis: Dict[str, Any]
@@ -101,11 +150,13 @@ class ChatContextPipeline:
     def _load_file_contents(self, files: List[str]) -> List[Dict[str, str]]:
         loaded: List[Dict[str, str]] = []
         for rel_path in files:
-            full_path = self.codebase_root / rel_path
             try:
+                full_path = resolve_workspace_path(self.codebase_root, rel_path)
+                if not full_path.is_file():
+                    continue
                 with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                     loaded.append({"file_path": rel_path, "content": f.read()})
-            except Exception:
+            except (OSError, ValueError, RuntimeError):
                 continue
         return loaded
 
@@ -144,7 +195,19 @@ class ChatContextPipeline:
         """
         Execute read-only /chat flow and return final answer + context stats.
         """
-        selected_files = self._select_relevant_files_from_skeletons(augmented_prompt, analysis)
+        parts = user_prompt.strip().split(maxsplit=1)
+        if parts and parts[0].lower() in ("/context", "/compact"):
+            if parts[0].lower() == "/compact":
+                answer = self._compact(parts[1] if len(parts) > 1 else "")
+            else:
+                answer = self._context_report()
+            return {"answer": answer, "selected_files": [], "symbols_with_code": []}
+
+        history = "\n\n".join(filter(None, [self.summary, *(text for text, _ in self.turns)]))
+        if history:
+            augmented_prompt += "\n\nPRIOR CHAT:\n" + history
+        selected = self._select_relevant_files_from_skeletons(augmented_prompt, analysis)
+        selected_files = list(dict.fromkeys([*selected, *self.pinned_files]))
         files_with_content = self._load_file_contents(selected_files)
 
         symbol_detection = self.symbol_detector.detect_affected_symbols(
@@ -168,6 +231,8 @@ class ChatContextPipeline:
                 "symbols_with_code": symbols_with_code,
             }
 
+        file_text = self._format_file_context(files_with_content)
+        symbol_text = self._format_symbol_context(symbols_with_code)
         prompt = answer_template.format(
             user_prompt=user_prompt,
             augmented_prompt=augmented_prompt,
@@ -175,12 +240,21 @@ class ChatContextPipeline:
             keywords=", ".join(analysis.get("keywords", [])),
             num_files=len(files_with_content),
             selected_files=", ".join(selected_files) if selected_files else "None",
-            files_content=self._format_file_context(files_with_content),
+            files_content=file_text,
             num_symbols=len(symbols_with_code),
-            symbols_with_code=self._format_symbol_context(symbols_with_code),
+            symbols_with_code=symbol_text,
         )
 
         answer = self.ai_client.generate_text(prompt, system_prompt).strip()
+        if answer:
+            sources = [f["file_path"] for f in files_with_content if f["file_path"] in selected]
+            sources.extend(s["file_path"] for s in symbols_with_code if s.get("file_path"))
+            self.turns.append((f"User:\n{user_prompt}\nAssistant:\n{answer}", sources))
+            self.context_chars = {
+                "Request and memory": max(0, len(prompt) - len(history) - len(file_text) - len(symbol_text)),
+                "Files and rules": len(file_text),
+                "Symbol chunks": len(symbol_text),
+            }
         return {
             "answer": answer or "No response generated.",
             "selected_files": selected_files,
