@@ -39,6 +39,7 @@ class AgentOrchestrator:
         )
         self.execution_mode = execution_mode
         self.prompts = config.get("agent_orchestrator_prompts") or {}
+        self.session_turn_history: List[Dict[str, Any]] = []
 
     def set_execution_mode(self, mode: str) -> None:
         normalized = "autonomous" if mode == "autonomous" else "ask"
@@ -46,7 +47,8 @@ class AgentOrchestrator:
         self.mcp_orchestrator.set_execution_mode(normalized)
 
     def run(self, user_prompt: str) -> Dict[str, Any]:
-        cumulative_history: List[Dict[str, Any]] = []
+        # Carry forward prior turns so the agent remembers what was asked and done
+        cumulative_history: List[Dict[str, Any]] = list(self.session_turn_history)
         max_loops = 3
 
         with rays_ui.orchestration_hud():
@@ -57,6 +59,18 @@ class AgentOrchestrator:
             user_prompt, result
         )
         rays_ui.orch_render_final_summary(result)
+
+        # Store turn summary in rolling session history (last 5 turns)
+        turn_entry = {
+            "type": "turn_summary",
+            "user_prompt": user_prompt,
+            "summary": result.get("narrative_summary", ""),
+            "history": result.get("history", []),
+            "complete": result.get("complete", False),
+        }
+        self.session_turn_history.append(turn_entry)
+        if len(self.session_turn_history) > 5:
+            self.session_turn_history = self.session_turn_history[-5:]
         
         # Save Execution-State Graph for FOGR Fine-Tuning
         try:
@@ -157,6 +171,9 @@ class AgentOrchestrator:
                     spawn_reason = (
                         step.get("spawn_reason") or reason or "Run workspace skill"
                     )
+                elif step_type == "service":
+                    label = f"service/{step.get('service_name', 'bg')}"
+                    spawn_reason = step.get("spawn_reason") or reason or "Run background service"
                 else:
                     label = f"mcp/{step.get('server', '?')}"
                     spawn_reason = (
@@ -178,6 +195,20 @@ class AgentOrchestrator:
                         cumulative_history,
                     )
                     cumulative_history.append(record)
+                elif step_type == "service":
+                    command = step.get("command")
+                    service_name = step.get("service_name", "background_task")
+                    from .terminal_engine import TerminalEngine
+                    import os
+                    _rays_dir = Path(os.path.expanduser(self.config.get("rays_dir", "~/.rays")))
+                    te = TerminalEngine(self.codebase_root, _rays_dir, self.ai_client, self.config)
+                    success, msg = te.run_background_service(command, service_name)
+                    cumulative_history.append({
+                        "type": "service",
+                        "command": command,
+                        "status": "success" if success else "error",
+                        "output": msg
+                    })
                 elif step_type == "mcp":
                     server_name = step.get("server")
                     if self._mcp_server_connection_lost(cumulative_history, server_name):
@@ -255,6 +286,8 @@ class AgentOrchestrator:
                 filtered.append({**step, "type": "skill"})
             elif step_type == "mcp" and step.get("server") in mcp_map:
                 filtered.append({**step, "type": "mcp"})
+            elif step_type == "service":
+                filtered.append({**step, "type": "service"})
         return filtered
 
     def _ensure_workspace_step(
@@ -286,7 +319,7 @@ class AgentOrchestrator:
         history: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         prompt = self.prompts.get("select_required_capabilities", "").format(
-            user_prompt=user_prompt,
+            user_prompt=user_prompt + "\n[SYSTEM: You can run persistent background services (like a dev server). Output a step with 'type': 'service', 'command': '<cmd>', 'service_name': '<name>']",
             skills_list=json.dumps(skills_list, indent=2),
             mcp_servers=json.dumps(mcp_capabilities, indent=2),
             execution_history=format_prior_executions(history, user_prompt),
@@ -307,7 +340,7 @@ class AgentOrchestrator:
             if c.get("name") in required_mcp_servers
         ]
         prompt = self.prompts.get("generate_agent_execution_plan", "").format(
-            user_prompt=user_prompt,
+            user_prompt=user_prompt + "\n[SYSTEM: You can run persistent background services (like a dev server). Output a step with 'type': 'service', 'command': '<cmd>', 'service_name': '<name>']",
             required_skills=json.dumps(required_skills),
             required_mcp_servers=json.dumps(required_mcp_servers),
             mcp_tool_catalog=json.dumps(catalog, indent=2, default=str),
@@ -319,21 +352,56 @@ class AgentOrchestrator:
         self, user_prompt: str, result: Dict[str, Any]
     ) -> str:
         template = self.prompts.get("generate_session_summary", "")
-        if not template:
-            return ""
         history = result.get("history") or []
         complete = result.get("complete", False)
-        try:
-            prompt = template.format(
-                user_prompt=user_prompt,
-                execution_history=format_prior_executions(history, user_prompt),
-                is_complete="yes" if complete else "no",
-                plan_summary=result.get("summary") or "",
-            )
-            return (self.ai_client.generate_text(prompt) or "").strip()
-        except Exception:
-            logger.exception("Failed to generate orchestration session summary")
-            return ""
+        summary_text = ""
+        if template:
+            try:
+                prompt = template.format(
+                    user_prompt=user_prompt,
+                    execution_history=format_prior_executions(history, user_prompt),
+                    is_complete="yes" if complete else "no",
+                    plan_summary=result.get("summary") or "",
+                )
+                summary_text = (self.ai_client.generate_text(prompt) or "").strip()
+            except Exception:
+                logger.exception("Failed to generate orchestration session summary")
+
+        if not summary_text:
+            # Construct a clear bulleted fallback summary from actions taken
+            actions_list = []
+            files_edited = set()
+            files_written = set()
+            commands_run = []
+            for h in history:
+                for a in h.get("actions", []):
+                    tool = a.get("tool")
+                    args = a.get("arguments") or {}
+                    if tool == "write_file" and args.get("path"):
+                        files_written.add(args.get("path"))
+                    elif tool == "patch_file" and args.get("path"):
+                        files_edited.add(args.get("path"))
+                    elif tool == "run_shell_command" and args.get("command"):
+                        commands_run.append(args.get("command")[:60])
+                    elif a.get("thought"):
+                        actions_list.append(a.get("thought")[:120])
+
+            lines = [f"**Execution Summary**: {result.get('summary', 'Tasks completed successfully.')}"]
+            if files_written:
+                lines.append("\n**Created Files**:")
+                for f in sorted(files_written):
+                    lines.append(f"- `{f}`")
+            if files_edited:
+                lines.append("\n**Modified Files**:")
+                for f in sorted(files_edited):
+                    lines.append(f"- `{f}`")
+            if commands_run:
+                lines.append("\n**Executed Commands**:")
+                for c in commands_run[:5]:
+                    lines.append(f"- `$ {c}`")
+            summary_text = "\n".join(lines)
+
+        return summary_text
 
     def _evaluate_completion(
         self, user_prompt: str, history: List[Dict[str, Any]]

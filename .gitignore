@@ -46,7 +46,6 @@ History.md
 **/*History*.md
 
 # Electron GUI — ship source for build-from-source; exclude binaries and deps
-Electron_app/RAYS-CORE-GUI/
 Electron_app/**/node_modules/
 Electron_app/**/dist/
 Electron_app/**/release/
@@ -58,3 +57,11 @@ Electron_app/**/resources/bundle-venv/
 Electron_app/**/electron/install-epoch.json
 Electron_app/**/.DS_Store
 Electron_app/**/__pycache__/
+
+# System codebase context documentation
+/RAYS-CODEBASE-EXPLANATION.md
+/MULTI_SESSION_ROUTER_ARCHITECTURE.md
+/PLASMA_GLOBE_AND_GENERAL_CONVERSATION_SPEC.md
+pi/
+hermes-agent/
+opencode/

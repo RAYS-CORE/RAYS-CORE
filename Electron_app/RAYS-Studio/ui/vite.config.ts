@@ -1,6 +1,7 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react-swc";
 import path from "path";
+import os from "node:os";
 import { spawn, ChildProcessWithoutNullStreams, execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
@@ -22,6 +23,7 @@ export default defineConfig(({ mode }) => ({
     host: "127.0.0.1",
     port: 8080,
     strictPort: true,
+    allowedHosts: ["user-ms-7e06.tail3d648e.ts.net", ".ts.net"],
     hmr: {
       overlay: true,
     },
@@ -45,7 +47,7 @@ export default defineConfig(({ mode }) => ({
         let proxyProcess: ChildProcessWithoutNullStreams | null = null;
         const startRayspyProxy = async () => {
           try {
-            const rayspyDir = path.join(cliRoot, "examples/skills/rayspy");
+            const rayspyDir = path.join(cliRoot, "src/rays_core/skills/rayspy");
             const proxyScript = path.join(rayspyDir, "proxy-server.mjs");
             const distIndex = path.join(rayspyDir, "dist/index.html");
             const nodeBinary = process.platform === "win32" ? "node.exe" : "node";
@@ -55,14 +57,14 @@ export default defineConfig(({ mode }) => ({
             } catch {
               console.warn(
                 "\n\x1b[33m[rays-session-manager] WARNING: rayspy UI dist folder not found.\x1b[0m\n" +
-                "\x1b[33mPlease run 'npm run build' inside 'examples/skills/rayspy' to compile it.\x1b[0m\n"
+                "\x1b[33mPlease run 'npm run build' inside 'src/rays_core/skills/rayspy' to compile it.\x1b[0m\n"
               );
             }
 
             proxyProcess = spawn(nodeBinary, [proxyScript], {
               cwd: rayspyDir,
               env: process.env,
-              stdio: "ignore",
+              stdio: "inherit",
             });
             console.log("[rays-session-manager] Auto-started rayspy proxy server from:", proxyScript);
           } catch (err: any) {
@@ -382,7 +384,329 @@ export default defineConfig(({ mode }) => ({
             res.end(JSON.stringify({ error: "Folder selection failed or was cancelled." }));
           }
         });
+
+        server.middlewares.use("/api/voice/transcribe", (req, res) => {
+          if (req.method !== "POST") {
+            res.statusCode = 405;
+            res.end("Method not allowed");
+            return;
+          }
+
+          let body = "";
+          req.on("data", (chunk) => {
+            body += chunk;
+          });
+
+          req.on("end", async () => {
+            try {
+              const { audioBase64, mimeType, provider } = JSON.parse(body || "{}");
+              const isWin = process.platform === "win32";
+
+              // Cross-platform Python resolver — venv first (has rays_core, edge-tts, faster-whisper)
+              const repoVenvPy = path.join(cliRoot, ".venv", isWin ? "Scripts/python.exe" : "bin/python");
+              const pythonCandidates: string[] = [
+                repoVenvPy,
+                process.env.PYTHON || "",
+                process.env.PYTHON3 || "",
+                ...(isWin ? [
+                  "python.exe",
+                  path.join(process.env.LOCALAPPDATA || "", "Programs", "Python", "Python312", "python.exe"),
+                  path.join(process.env.LOCALAPPDATA || "", "Programs", "Python", "Python311", "python.exe"),
+                  path.join(os.homedir(), "AppData", "Local", "Programs", "Python", "Python312", "python.exe"),
+                  "python",
+                ] : []),
+                ...(!isWin && process.platform === "darwin" ? [
+                  "/opt/homebrew/bin/python3",
+                  "/opt/anaconda3/bin/python3",
+                  "/usr/local/bin/python3",
+                  "python3",
+                ] : []),
+                ...(!isWin && process.platform === "linux" ? [
+                  "/usr/bin/python3",
+                  "/usr/local/bin/python3",
+                  "/usr/bin/python",
+                  "python3",
+                ] : []),
+                "python",
+              ].filter(Boolean);
+
+              let selectedPython = isWin ? "python" : "python3";
+              for (const c of pythonCandidates) {
+                if (!c) continue;
+                if (c.includes("/") || c.includes("\\") || c.includes(".exe")) {
+                  if (await fs.stat(c).then(() => true).catch(() => false)) {
+                    selectedPython = c;
+                    break;
+                  }
+                } else {
+                  selectedPython = c;
+                  break;
+                }
+              }
+
+              const srcPath = path.join(cliRoot, "src");
+
+              // Cross-platform PATH: add OS-specific dirs without overriding existing PATH
+              const extraPaths = isWin
+                ? []
+                : process.platform === "darwin"
+                  ? ["/opt/homebrew/bin", "/opt/anaconda3/bin", "/usr/local/bin", "/usr/bin"]
+                  : ["/usr/bin", "/usr/local/bin"];
+
+              const envPath = [
+                ...extraPaths,
+                process.env.PATH || "",
+              ].filter(Boolean).join(isWin ? ";" : ":");
+
+              const pyPathSep = isWin ? ";" : ":";
+
+              const pythonScript = `
+import sys, json, os
+
+sys.path.insert(0, ${JSON.stringify(srcPath)})
+
+try:
+    raw = sys.stdin.buffer.read()
+    data = raw.decode("utf-8", errors="ignore").strip()
+    m_type = sys.argv[1] if len(sys.argv) > 1 else "audio/webm"
+    p_provider = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] != "" else None
+    from rays_core.voice_transcriber import transcribe_audio_base64
+    res = transcribe_audio_base64(data, m_type, provider=p_provider)
+except Exception as e:
+    import traceback
+    res = {"success": False, "transcript": "", "error": str(e), "traceback": traceback.format_exc()}
+
+print("JSON_START" + json.dumps(res) + "JSON_END")
+`;
+
+              const proc = spawn(selectedPython, ["-c", pythonScript, mimeType || "audio/webm", provider || ""], {
+                env: {
+                  ...process.env,
+                  PATH: envPath,
+                  PYTHONPATH: `${srcPath}${pyPathSep}${process.env.PYTHONPATH || ""}`,
+                  PYTHONUTF8: "1",
+                },
+                cwd: os.homedir(),
+              });
+
+              let output = "";
+              proc.stdout.on("data", (d) => {
+                output += d.toString("utf8");
+              });
+              proc.stderr.on("data", (d) => {
+                console.warn("[Vite STT]", d.toString("utf8").trim());
+              });
+
+              let closed = false;
+              // 20s timeout — allows slower machines and local faster-whisper time to complete
+              const timer = setTimeout(() => {
+                if (!closed) {
+                  closed = true;
+                  try { proc.kill(); } catch {} // cross-platform kill (no SIGKILL)
+                  if (!res.writableEnded) {
+                    res.setHeader("content-type", "application/json");
+                    res.end(JSON.stringify({ success: false, transcript: "", error: "Transcription timeout (20s). Ensure ffmpeg is installed and in PATH." }));
+                  }
+                }
+              }, 20000);
+
+              proc.stdin.on("error", () => {});
+              proc.on("error", (err) => {
+                if (closed) return;
+                closed = true;
+                clearTimeout(timer);
+                if (!res.writableEnded) {
+                  res.setHeader("content-type", "application/json");
+                  res.end(JSON.stringify({ success: false, transcript: "", error: `Failed to start Python: ${String(err)}` }));
+                }
+              });
+
+              proc.on("close", () => {
+                if (closed) return;
+                closed = true;
+                clearTimeout(timer);
+                const match = output.match(/JSON_START([\s\S]*?)JSON_END/);
+                res.setHeader("content-type", "application/json");
+                if (match) {
+                  try {
+                    res.end(match[1]);
+                    return;
+                  } catch {
+                    // fall through
+                  }
+                }
+                res.end(JSON.stringify({ success: false, transcript: "", error: output || "Transcription failed" }));
+              });
+
+              try {
+                proc.stdin.write(audioBase64 || "");
+                proc.stdin.end();
+              } catch {
+                // ignore EPIPE
+              }
+            } catch (err: any) {
+              if (!res.writableEnded) {
+                res.statusCode = 500;
+                res.setHeader("content-type", "application/json");
+                res.end(JSON.stringify({ success: false, transcript: "", error: err.message }));
+              }
+            }
+          });
+        });
+
+        // ── TTS endpoint: POST /api/voice/tts ────────────────────────────────
+        // Body: { text, provider?, voice?, speed? }
+        // Returns: { success, audioBase64, mimeType, provider, error }
+        server.middlewares.use("/api/voice/tts", (req, res) => {
+          if (req.method !== "POST") {
+            res.statusCode = 405;
+            res.end("Method not allowed");
+            return;
+          }
+
+          let body = "";
+          req.on("data", (chunk) => { body += chunk; });
+          req.on("end", async () => {
+            try {
+              const { text, provider, voice, speed } = JSON.parse(body || "{}");
+              if (!text || !text.trim()) {
+                res.setHeader("content-type", "application/json");
+                res.end(JSON.stringify({ success: false, audioBase64: "", error: "No text provided" }));
+                return;
+              }
+
+              const isWin = process.platform === "win32";
+              const srcPath = path.join(cliRoot, "src");
+              const pyPathSep = isWin ? ";" : ":";
+              const extraPaths = isWin
+                ? []
+                : process.platform === "darwin"
+                  ? ["/opt/homebrew/bin", "/opt/anaconda3/bin", "/usr/local/bin", "/usr/bin"]
+                  : ["/usr/bin", "/usr/local/bin"];
+              const envPath = [...extraPaths, process.env.PATH || ""].filter(Boolean).join(isWin ? ";" : ":");
+
+              // Python resolver — venv first (has edge-tts, rays_core, etc.)
+              const repoVenvPyTts = path.join(cliRoot, ".venv", isWin ? "Scripts/python.exe" : "bin/python");
+              let selectedPython = isWin ? "python" : "python3";
+              for (const c of [repoVenvPyTts, process.env.PYTHON || "", process.env.PYTHON3 || "", ...(isWin ? ["python"] : ["python3", "python"])].filter(Boolean)) {
+                if (c.includes("/") || c.includes("\\") || c.includes(".exe")) {
+                  if (await fs.stat(c).then(() => true).catch(() => false)) { selectedPython = c; break; }
+                } else { selectedPython = c; break; }
+              }
+
+              const ttsScript = `
+import sys, json
+sys.path.insert(0, ${JSON.stringify(srcPath)})
+try:
+    raw = sys.stdin.buffer.read().decode("utf-8", errors="ignore").strip()
+    params = json.loads(raw) if raw else {}
+    from rays_core.voice_tts import synthesize_speech
+    res = synthesize_speech(
+        params.get("text", ""),
+        provider=params.get("provider"),
+        voice=params.get("voice"),
+        speed=float(params.get("speed", 1.0)),
+    )
+except Exception as e:
+    import traceback
+    res = {"success": False, "audioBase64": "", "mimeType": "audio/mpeg", "provider": "", "error": str(e), "traceback": traceback.format_exc()}
+print("JSON_START" + json.dumps(res) + "JSON_END")
+`;
+
+              const proc = spawn(selectedPython, ["-c", ttsScript], {
+                env: { ...process.env, PATH: envPath, PYTHONPATH: `${srcPath}${pyPathSep}${process.env.PYTHONPATH || ""}`, PYTHONUTF8: "1" },
+                cwd: os.homedir(),
+              });
+
+              let output = "";
+              proc.stdout.on("data", (d) => { output += d.toString("utf8"); });
+              proc.stderr.on("data", (d) => { console.warn("[Vite TTS]", d.toString("utf8").trim()); });
+
+              let closed = false;
+              const timer = setTimeout(() => {
+                if (!closed) {
+                  closed = true;
+                  try { proc.kill(); } catch {}
+                  if (!res.writableEnded) {
+                    res.setHeader("content-type", "application/json");
+                    res.end(JSON.stringify({ success: false, audioBase64: "", error: "TTS timeout (30s)" }));
+                  }
+                }
+              }, 30000);
+
+              proc.stdin.on("error", () => {});
+              proc.on("error", (err) => {
+                if (closed) return; closed = true; clearTimeout(timer);
+                if (!res.writableEnded) {
+                  res.setHeader("content-type", "application/json");
+                  res.end(JSON.stringify({ success: false, audioBase64: "", error: `Python error: ${String(err)}` }));
+                }
+              });
+              proc.on("close", () => {
+                if (closed) return; closed = true; clearTimeout(timer);
+                const match = output.match(/JSON_START([\s\S]*?)JSON_END/);
+                res.setHeader("content-type", "application/json");
+                if (match) { try { res.end(match[1]); return; } catch {} }
+                res.end(JSON.stringify({ success: false, audioBase64: "", error: output || "TTS failed" }));
+              });
+
+              try {
+                proc.stdin.write(JSON.stringify({ text, provider, voice, speed }));
+                proc.stdin.end();
+              } catch { /* ignore EPIPE */ }
+            } catch (err: any) {
+              if (!res.writableEnded) {
+                res.statusCode = 500;
+                res.setHeader("content-type", "application/json");
+                res.end(JSON.stringify({ success: false, audioBase64: "", error: err.message }));
+              }
+            }
+          });
+        });
+
+        // ── Voice list endpoint: GET /api/voice/voices ───────────────────────
+        // Returns list of available Edge TTS voices
+        server.middlewares.use("/api/voice/voices", (req, res) => {
+          if (req.method !== "GET") { res.statusCode = 405; res.end(); return; }
+          const isWin = process.platform === "win32";
+          const srcPath = path.join(cliRoot, "src");
+          const pyPathSep = isWin ? ";" : ":";
+          const extraPaths = isWin ? [] : process.platform === "darwin"
+            ? ["/opt/homebrew/bin", "/usr/local/bin"] : ["/usr/bin", "/usr/local/bin"];
+          const envPath = [...extraPaths, process.env.PATH || ""].filter(Boolean).join(isWin ? ";" : ":");
+          // Use repo .venv python first — has edge-tts installed
+          const repoVenvPyVoices = path.join(cliRoot, ".venv", isWin ? "Scripts/python.exe" : "bin/python");
+          const { existsSync: _existsSync } = require("node:fs");
+          const selectedPython = _existsSync(repoVenvPyVoices) ? repoVenvPyVoices : (isWin ? "python" : "python3");
+
+          const voiceScript = `
+import sys, json
+sys.path.insert(0, ${JSON.stringify(srcPath)})
+try:
+    from rays_core.voice_tts import list_edge_voices
+    res = list_edge_voices()
+except Exception as e:
+    res = {"success": False, "voices": [], "error": str(e)}
+print("JSON_START" + json.dumps(res) + "JSON_END")
+`;
+          let output = "";
+          const proc = spawn(selectedPython, ["-c", voiceScript], {
+            env: { ...process.env, PATH: envPath, PYTHONPATH: `${srcPath}${pyPathSep}${process.env.PYTHONPATH || ""}`, PYTHONUTF8: "1" },
+          });
+          proc.stdout.on("data", (d) => { output += d.toString("utf8"); });
+          proc.stderr.on("data", (d) => { console.warn("[Vite Voices]", d.toString("utf8").trim()); });
+          proc.on("close", () => {
+            const match = output.match(/JSON_START([\s\S]*?)JSON_END/);
+            res.setHeader("content-type", "application/json");
+            res.end(match ? match[1] : JSON.stringify({ success: false, voices: [], error: "Failed" }));
+          });
+          proc.on("error", () => {
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ success: false, voices: [], error: "Python not found" }));
+          });
+        });
       },
+
     },
   ],
   resolve: {

@@ -11,7 +11,9 @@ import {
   type AppearanceSettings,
 } from "@/services/workspaceStorage";
 
-const categories = ["AI Providers", "API Keys", "MCP Config", "Appearance"];
+import { VoiceSettingsPanel } from "@/components/ide/VoiceSettingsPanel";
+
+const categories = ["AI Providers", "API Keys", "MCP Config", "Appearance", "Voice"];
 
 const providers: { id: StoredProviderSettings["provider"]; label: string }[] = [
   { id: "ollama", label: "Ollama (Local)" },
@@ -153,14 +155,14 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
                       />
                     </div>
                   )}
-                  {provider === "rays_studio" && (
+                  {(provider === "rays_studio" || provider === "ollama") && (
                     <div className="space-y-2">
                       <label className="text-ui font-medium text-foreground/80">Base URL</label>
                       <input
                         type="text"
                         value={baseUrl}
                         onChange={(e) => setBaseUrl(e.target.value)}
-                        placeholder="http://localhost:8001/v1"
+                        placeholder={provider === "ollama" ? "http://localhost:11434" : "http://localhost:8001/v1"}
                         className="w-full bg-secondary rounded-md px-3 py-2 text-ui text-foreground focus:outline-none focus:ring-1 focus:ring-rays-pink"
                       />
                     </div>
@@ -360,6 +362,10 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
                     </div>
                   </div>
                 </div>
+              )}
+
+              {activeCategory === "Voice" && (
+                <VoiceSettingsPanel />
               )}
             </div>
           </motion.div>

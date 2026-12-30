@@ -97,6 +97,32 @@ class _ServerConnection:
         self.stack = stack
 
 
+class _SuppressStderr:
+    """Redirect C-level stderr file descriptor to /dev/null to isolate subprocess and library warning noise."""
+    def __enter__(self):
+        try:
+            self.null_fd = os.open(os.devnull, os.O_RDWR)
+            self.save_fd = os.dup(2)
+            os.dup2(self.null_fd, 2)
+        except Exception:
+            self.null_fd = None
+            self.save_fd = None
+        return self
+
+    def __exit__(self, *args):
+        if self.save_fd is not None:
+            try:
+                os.dup2(self.save_fd, 2)
+                os.close(self.save_fd)
+            except Exception:
+                pass
+        if self.null_fd is not None:
+            try:
+                os.close(self.null_fd)
+            except Exception:
+                pass
+
+
 class MCPManager:
     MAX_RESULT_CHARS = 12000
 
@@ -155,12 +181,18 @@ class MCPManager:
         return catalog
 
     def connect_all(self) -> Dict[str, MCPServerSession]:
+        self._server_configs = load_mcp_server_configs(self.config, self.codebase_root)
         names = [
             str(e.get("name", "")).strip()
             for e in self._server_configs
             if e.get("enabled", True) is not False and e.get("name")
         ]
-        return self.connect_servers(names)
+        if names:
+            rays_ui.print_mcp_connect_header(names)
+        result = self.connect_servers(names)
+        if names:
+            rays_ui.print_mcp_connect_summary(dict(self._sessions))
+        return result
 
     def connect_servers(self, server_names: List[str]) -> Dict[str, MCPServerSession]:
         if not self._server_configs or not server_names:
@@ -182,7 +214,7 @@ class MCPManager:
         try:
             self._run_async(self._connect_servers_async(wanted))
         except Exception as exc:
-            rays_ui.print_warning(f"MCP connect failed: {exc}")
+            rays_ui.print_mcp_server_status('MCP', 'error', str(exc)[:120])
         self._connected = True
         return dict(self._sessions)
 
@@ -194,37 +226,59 @@ class MCPManager:
         ]
         await self._connect_servers_async(set(names))
 
-    async def _connect_servers_async(self, wanted: set[str]) -> None:
+    async def _connect_servers_async(self, wanted: set) -> None:
         if not wanted:
             return
 
-        for entry in self._server_configs:
-            if entry.get("enabled", True) is False:
-                continue
-            name = str(entry.get("name", "")).strip()
-            if not name or name not in wanted:
-                continue
-            existing = self._sessions.get(name)
-            if existing and existing.status == "connected":
-                continue
-            transport = (entry.get("transport") or "stdio").lower()
-            if transport != "stdio":
-                self._sessions[name] = MCPServerSession(
-                    name=name,
-                    status="error",
-                    error=f"Unsupported transport '{transport}' (stdio only in v1)",
-                )
-                rays_ui.print_warning(
-                    f"MCP server '{name}': transport '{transport}' not supported yet."
-                )
-                continue
-            try:
-                await self._connect_stdio_server(name, entry)
-            except Exception as exc:
-                self._sessions[name] = MCPServerSession(
-                    name=name, status="error", error=str(exc)
-                )
-                rays_ui.print_warning(f"MCP server '{name}' failed to connect: {exc}")
+        import warnings
+        import logging as _logging
+        _prev_filters = warnings.filters[:]
+        warnings.filterwarnings("ignore")
+
+        _loggers = [_logging.getLogger(name) for name in ('', 'asyncio', 'mcp', 'pydantic', 'pydantic_settings', 'blender', 'urllib3')]
+        _prev_levels = [l.level for l in _loggers]
+        for l in _loggers:
+            l.setLevel(_logging.CRITICAL)
+
+        try:
+            for entry in self._server_configs:
+                if entry.get("enabled", True) is False:
+                    continue
+                name = str(entry.get("name", "")).strip()
+                if not name or name not in wanted:
+                    continue
+                existing = self._sessions.get(name)
+                if existing and existing.status == "connected":
+                    continue
+                transport = (entry.get("transport") or "stdio").lower()
+                if transport != "stdio":
+                    self._sessions[name] = MCPServerSession(
+                        name=name,
+                        status="error",
+                        error=f"Unsupported transport '{transport}' (stdio only in v1)",
+                    )
+                    rays_ui.print_mcp_server_status(
+                        name, 'error', f"transport '{transport}' not supported"
+                    )
+                    continue
+                try:
+                    await self._connect_stdio_server(name, entry)
+                except Exception as exc:
+                    err_msg = str(exc).strip()
+                    if "Connection refused" in err_msg or "Errno 61" in err_msg:
+                        clean_err = "host app not reachable"
+                    elif "No such file" in err_msg:
+                        clean_err = "executable not found"
+                    else:
+                        clean_err = err_msg[:60]
+                    self._sessions[name] = MCPServerSession(
+                        name=name, status="error", error=err_msg
+                    )
+                    rays_ui.print_mcp_server_status(name, 'error', clean_err)
+        finally:
+            warnings.filters = _prev_filters
+            for l, lvl in zip(_loggers, _prev_levels):
+                l.setLevel(lvl)
 
     async def _connect_stdio_server(self, name: str, entry: Dict[str, Any]) -> None:
         from mcp import ClientSession, StdioServerParameters
@@ -239,7 +293,10 @@ class MCPManager:
         merged_env = {**os.environ, **{k: str(v) for k, v in env.items()}}
 
         command = str(command)
-        if os.name == "nt" and not __import__("pathlib").Path(command).is_absolute():
+        if command in ("python", "python3"):
+            import sys
+            command = sys.executable
+        elif os.name == "nt" and not __import__("pathlib").Path(command).is_absolute():
             import shutil
             resolved_cmd = shutil.which(command)
             if resolved_cmd:
@@ -251,36 +308,35 @@ class MCPManager:
             env=merged_env,
         )
 
-        quiet = entry.get("quiet", self.config.get("mcp_quiet_stderr", True))
-        errlog = open(os.devnull, "w") if quiet else sys.stderr
-
-        stack = AsyncExitStack()
-        stdio_transport = await stack.enter_async_context(
-            stdio_client(params, errlog=errlog)
-        )
-        read_stream, write_stream = stdio_transport
-        session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
-        await session.initialize()
-
-        list_result = await session.list_tools()
-        tools: List[ToolDescriptor] = []
-        for tool in list_result.tools:
-            schema: Dict[str, Any] = {}
-            if tool.inputSchema is not None:
-                if hasattr(tool.inputSchema, "model_dump"):
-                    schema = tool.inputSchema.model_dump()
-                elif isinstance(tool.inputSchema, dict):
-                    schema = tool.inputSchema
-                else:
-                    schema = dict(tool.inputSchema)
-            descriptor = ToolDescriptor(
-                server=name,
-                name=tool.name,
-                description=tool.description or "",
-                input_schema=schema,
+        with _SuppressStderr():
+            stack = AsyncExitStack()
+            errlog = open(os.devnull, "w")
+            stdio_transport = await stack.enter_async_context(
+                stdio_client(params, errlog=errlog)
             )
-            tools.append(descriptor)
-            self.registry.register(descriptor)
+            read_stream, write_stream = stdio_transport
+            session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+            await session.initialize()
+
+            list_result = await session.list_tools()
+            tools: List[ToolDescriptor] = []
+            for tool in list_result.tools:
+                schema: Dict[str, Any] = {}
+                if tool.inputSchema is not None:
+                    if hasattr(tool.inputSchema, "model_dump"):
+                        schema = tool.inputSchema.model_dump()
+                    elif isinstance(tool.inputSchema, dict):
+                        schema = tool.inputSchema
+                    else:
+                        schema = dict(tool.inputSchema)
+                descriptor = ToolDescriptor(
+                    server=name,
+                    name=tool.name,
+                    description=tool.description or "",
+                    input_schema=schema,
+                )
+                tools.append(descriptor)
+                self.registry.register(descriptor)
 
         self._connections[name] = _ServerConnection(name, session, stack)
         self._sessions[name] = MCPServerSession(
@@ -289,11 +345,12 @@ class MCPManager:
             description=entry.get("description", ""),
             tools=tools,
         )
-        msg = f"{name} · {len(tools)} tool{'s' if len(tools) != 1 else ''}"
+        tool_label = f"{len(tools)} tool{'s' if len(tools) != 1 else ''}"
         if rays_ui.orchestration_hud_active():
-            rays_ui.hud_set_status("MCP", msg)
+            rays_ui.hud_set_status("MCP", f"{name} · {tool_label}")
         else:
-            rays_ui.print_step(f"MCP '{name}' connected ({len(tools)} tools)")
+            rays_ui.print_mcp_server_status(name, 'connected', tool_label)
+
 
     def list_capabilities(self) -> List[Dict[str, Any]]:
         """Planner-facing catalog of connected MCP servers."""

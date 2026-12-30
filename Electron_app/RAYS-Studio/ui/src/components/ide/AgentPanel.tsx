@@ -3,6 +3,7 @@ import { Send, Bot, User, Square } from "lucide-react";
 import { ThinkingIndicator } from "@/components/agent/ThinkingIndicator";
 import { resolveThinkingDisplayPhase } from "@/components/agent/thinkingDisplay";
 import type { ChatMessage, ThinkingPhase } from "@/services/raysSession";
+import { SlashCommandMenu } from "@/components/agent/SlashCommandMenu";
 
 type AgentPanelProps = {
   messages: ChatMessage[];
@@ -138,6 +139,7 @@ export function AgentPanel({
 
       <div className="p-2 border-t" style={{ borderColor: "rgba(255,255,255,0.05)" }}>
         <div className="flex items-end gap-2">
+          <SlashCommandMenu input={input} onSelect={setInput} inputRef={textareaRef} />
           <textarea
             ref={textareaRef}
             value={input}

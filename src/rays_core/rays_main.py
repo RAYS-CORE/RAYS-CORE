@@ -37,6 +37,36 @@ from .skills_orchestrator import SkillsOrchestrator
 from .mcp_manager import MCPManager
 from .agent_orchestrator import AgentOrchestrator
 
+def fetch_local_ollama_models(endpoint: Optional[str] = None) -> List[str]:
+    """Robustly fetch models from local Ollama across 127.0.0.1, localhost, and OLLAMA_HOST."""
+    import os
+    import requests
+    env_host = os.getenv("OLLAMA_HOST", "").strip()
+    candidates = []
+    if endpoint:
+        candidates.append(endpoint.rstrip("/"))
+    if env_host:
+        if not env_host.startswith("http"):
+            env_host = f"http://{env_host}"
+        candidates.append(env_host.rstrip("/"))
+    candidates.extend(["http://127.0.0.1:11434", "http://localhost:11434"])
+    
+    seen = set()
+    unique_candidates = [c for c in candidates if not (c in seen or seen.add(c))]
+    
+    for base in unique_candidates:
+        try:
+            url = f"{base}/api/tags"
+            resp = requests.get(url, timeout=6)
+            if resp.status_code == 200:
+                raw_models = resp.json().get('models', [])
+                fetched = [m['name'] for m in raw_models if isinstance(m, dict) and m.get('name')]
+                if fetched:
+                    return fetched
+        except Exception:
+            continue
+    return []
+
 class RAYS:
     def __init__(
         self,
@@ -69,12 +99,13 @@ class RAYS:
         self.deterministic_history = [] 
 
         # Initialize AI client for text generation
-        llm_endpoint = self.config['llm'].get('ollama_endpoint', 'http://localhost:11434/api/generate')
+        llm_endpoint = self.config['llm'].get('ollama_endpoint', 'http://localhost:11434')
         self.ai_client = AIClient({
             'provider': self.config['llm']['provider'],
             'model': self.config['llm']['model'],
             'base_url': llm_endpoint.replace('/api/generate', '').replace('/api', ''),
             'api_key': self.config['llm'].get('api_key', ''),
+            'num_ctx': self.config['llm'].get('num_ctx', 32768),
             'delay': 0.1
         })
         
@@ -246,15 +277,18 @@ class RAYS:
             [f"- {m['name']} ({m['file_path']}): {m['relevance_explanation']}" for m in filtered_memories]
         )
 
-        history_objs = self.deterministic_history[-2:]
-        if len(history_objs) < 2:
-            persistent_history = self.memory_mgr.retrieve_last_n_memories(2 - len(history_objs))
+        history_objs = self.deterministic_history[-3:]
+        if len(history_objs) < 3:
+            persistent_history = self.memory_mgr.retrieve_last_n_memories(3 - len(history_objs))
             history_objs = persistent_history + history_objs
 
         history_context = "\n".join([f"CHAT HISTORY SUMMARY:\n{json.dumps(h, indent=2)}" for h in history_objs])
+        active_proc_ctx = self.skills_orchestrator.get_active_processes_context()
         augmented_prompt = (
-            f"{user_prompt}\n\nHISTORICAL CONTEXT (SIMILAR PAST CHANGES):\n{memory_context_text}\n\n"
-            f"RECENT ACTIVITY (LAST 2 TASKS):\n{history_context}"
+            f"{user_prompt}\n\n"
+            f"ACTIVE BACKGROUND SERVICES & PROCESSES (live state & logs):\n{active_proc_ctx}\n\n"
+            f"HISTORICAL CONTEXT (SIMILAR PAST CHANGES):\n{memory_context_text}\n\n"
+            f"RECENT ACTIVITY (LAST 3 TASKS & TURNS):\n{history_context}"
         )
 
         return {
@@ -647,8 +681,18 @@ def main():
     Always interactive — slash commands for in-session control.
     """
     import sys
+    import os
     import argparse
     from pathlib import Path
+
+    # Force UTF-8 I/O globally so skill scripts printing non-ASCII content
+    # (e.g. author names, emoji, foreign characters) never crash on Windows.
+    os.environ.setdefault("PYTHONUTF8", "1")
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     
     parser = argparse.ArgumentParser(
         description="RAYS — AI-Powered Development Assistant",
@@ -676,6 +720,48 @@ def main():
         help="Path to the codebase (default: current directory)"
     )
     
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch RAYS in OpenCode-style Text User Interface (TUI) mode"
+    )
+
+    parser.add_argument(
+        "--voice",
+        action="store_true",
+        help="Launch RAYS in voice mode — say 'Hey RAYS' then your command (cross-platform: Win/macOS/Linux)"
+    )
+
+    parser.add_argument(
+        "--voice-device",
+        type=int,
+        default=None,
+        dest="voice_device",
+        help="Microphone device index for voice mode (use --voice-list-devices to find)"
+    )
+
+    parser.add_argument(
+        "--voice-no-wake",
+        action="store_true",
+        dest="voice_no_wake",
+        help="Voice mode: every utterance is a command (skip 'Hey RAYS' wake phrase)"
+    )
+
+    parser.add_argument(
+        "--voice-tts-voice",
+        type=str,
+        default=None,
+        dest="voice_tts_voice",
+        help="TTS voice for voice mode, e.g. 'en-US-GuyNeural' (Edge TTS) or 'alloy' (OpenAI)"
+    )
+
+    parser.add_argument(
+        "--voice-list-devices",
+        action="store_true",
+        dest="voice_list_devices",
+        help="List available microphone input devices and exit"
+    )
+
     parser.add_argument(
         "--reindex",
         action="store_true",
@@ -726,7 +812,19 @@ def main():
         "--pull",
         type=str,
         default=None,
-        help="Pull a model from Hugging Face for RAYS Studio"
+        help="Pull a LLM from Hugging Face for RAYS Studio"
+    )
+    parser.add_argument(
+        "--pull-sd",
+        type=str,
+        default=None,
+        help="Pull a Diffusion model from Hugging Face for RAYS Studio (via stable-diffusion.cpp)"
+    )
+    parser.add_argument(
+        "--generate-sd",
+        type=str,
+        default=None,
+        help="Generate an image using the loaded Diffusion model (Requires a prompt)"
     )
     parser.add_argument(
         "--auto",
@@ -759,8 +857,23 @@ def main():
     
     args = parser.parse_args()
 
-    # RAYS Studio Execution Path
-    if args.studio or args.pull or args.host or args.core or args.start or args.finetune or args.amd_sync:
+    # ── Voice device listing (early exit, no RAYS session needed) ──────────
+    if getattr(args, "voice_list_devices", False):
+        from rays_core.voice_mode import list_mic_devices
+        devs = list_mic_devices()
+        if devs:
+            print("\n  Available microphone input devices:\n")
+            for d in devs:
+                print(f"    [{d['index']}] {d['name']}  "
+                      f"(ch: {d['channels']}, {d['rate']:.0f} Hz)")
+            print(f"\n  Use: rays --voice --voice-device <index> .\n")
+        else:
+            print("  No input devices found or no mic backend available.")
+            print("  Install PyAudio: pip install pyaudio")
+        sys.exit(0)
+
+
+    if args.studio or args.pull or args.pull_sd or args.generate_sd or args.host or args.core or args.start or args.finetune or args.amd_sync:
         try:
             import rays_studio.daemon as daemon
             from rays_studio.tui import RAYSStudioTUI
@@ -790,9 +903,92 @@ def main():
                             gguf_path = os.path.join(root, f)
                             print(f"Found GGUF at {gguf_path}. Starting local llama.cpp host...")
                             llama_manager.start_server(gguf_path)
+                            print("Press Ctrl+C to stop the server.")
+                            import time
+                            try:
+                                while True:
+                                    time.sleep(1)
+                            except KeyboardInterrupt:
+                                llama_manager.stop_server()
                             break
             except Exception as e:
                 print(f"Error pulling model: {e}")
+            sys.exit(0)
+
+        if args.pull_sd:
+            print(f"Pulling Diffusion model '{args.pull_sd}' from Hugging Face...")
+            try:
+                from huggingface_hub import snapshot_download
+                from rays_studio.sd_cpp_manager import manager as sd_manager
+                import os
+                
+                print(f"Downloading files for Diffusion model {args.pull_sd}...")
+                model_path = snapshot_download(
+                    repo_id=args.pull_sd,
+                    local_files_only=False,
+                    allow_patterns=["*.gguf", "*.safetensors"]
+                )
+                print(f"Successfully pulled and registered Diffusion model '{args.pull_sd}' to {model_path}.")
+                
+                # Auto-host if safetensors or gguf is found
+                found_model = False
+                for root, _, files in os.walk(model_path):
+                    for f in files:
+                        if f.endswith('.gguf') or f.endswith('.safetensors'):
+                            mod_path = os.path.join(root, f)
+                            print(f"Found model file at {mod_path}. Starting local sd.cpp server...")
+                            sd_manager.start_server(mod_path)
+                            found_model = True
+                            print("Press Ctrl+C to stop the server.")
+                            import time
+                            try:
+                                while True:
+                                    time.sleep(1)
+                            except KeyboardInterrupt:
+                                sd_manager.stop_server()
+                            found_model = True
+                            break
+                    if found_model:
+                        break
+            except Exception as e:
+                print(f"Error pulling Diffusion model: {e}")
+            sys.exit(0)
+            
+        if args.generate_sd:
+            from rays_studio.sd_cpp_manager import manager as sd_manager
+            import os
+            print(f"Generating image for prompt: '{args.generate_sd}'...")
+            
+            # Since stable-diffusion.cpp requires a model to be explicitly specified, 
+            # we'll look for a default or previously pulled model in the cache, or expect one to be set.
+            # In a real daemon, current_model would be persisted. For the CLI one-off run, 
+            # we'll scan the HF cache or ~/.rays/models for the first available SD model if not set.
+            if not sd_manager.current_model:
+                hf_cache = os.path.expanduser("~/.cache/huggingface/hub")
+                found = False
+                if os.path.exists(hf_cache):
+                    for root, dirs, files in os.walk(hf_cache):
+                        # Skip known non-diffusion models
+                        if "sentence-transformers" in root.lower() or "llm" in root.lower():
+                            continue
+                        for f in files:
+                            if f.endswith('.gguf') and ('sd' in root.lower() or 'diffusion' in root.lower() or 'flux' in root.lower()):
+                                sd_manager.current_model = os.path.join(root, f)
+                                print(f"Auto-selected Diffusion model: {sd_manager.current_model}")
+                                found = True
+                                break
+                        if found: break
+                
+                if not found:
+                    print("Error: No valid diffusion model (.gguf) found in cache. Please run `--pull-sd` first.")
+                    sys.exit(1)
+            
+            output_file = "output.png"
+            success = sd_manager.generate_image(args.generate_sd, output_file)
+            if success:
+                print(f"Successfully generated image and saved to {output_file}")
+            else:
+                print("Failed to generate image.")
             sys.exit(0)
 
         if args.host:
@@ -891,6 +1087,7 @@ def main():
             
             sys.exit(0)
 
+
         # Launch GUI/TUI Dashboard
         print("Launching RAYS Studio Dashboard...")
         app = RAYSStudioTUI()
@@ -914,8 +1111,83 @@ def main():
     rays = None
 
     try:
-        # Show banner
-        rays_ui.display_banner()
+        # Launch OpenCode-Style TUI Dashboard
+        if args.tui:
+            try:
+                from . import rays_tui
+                rays_tui.launch_tui(str(codebase_path), config_path, args.conversation_id)
+                sys.exit(0)
+            except Exception as e:
+                print(f"Error launching TUI: {e}")
+                sys.exit(1)
+
+        # ── Voice mode ──────────────────────────────────────────
+        if args.voice:
+            from .voice_mode import check_voice_deps, voice_loop, speak, list_mic_devices
+            ok, missing = check_voice_deps()
+            if not ok:
+                rays_ui.print_error(
+                    "Voice mode missing packages: " + ", ".join(missing) + "\n"
+                    "  RAYS will attempt auto-install on next run, or install manually:\n"
+                    "  pip install " + " ".join(missing)
+                )
+                sys.exit(1)
+
+            rays_ui.display_banner(model="voice mode", cwd=str(codebase_path))
+            rays_ui.print_step("Initializing RAYS for voice session...")
+
+            # Build RAYS instance (same flow as normal, provider selection skipped
+            # in voice mode — uses whatever is in config.yaml already)
+            with open(config_path, "r") as f:
+                _vcfg = yaml.safe_load(f)
+            _vmodel = _vcfg.get("llm", {}).get("model", "")
+
+            with rays_ui.spinner("Initializing RAYS"):
+                rays = RAYS(
+                    codebase_root=str(codebase_path),
+                    config_path=config_path,
+                    conversation_id=args.conversation_id,
+                )
+
+            if args.auto_approve:
+                rays.set_execution_mode("autonomous")
+
+            rays.skills_orchestrator.discover_skills()
+            rays.mcp_manager.connect_all()
+
+            def _voice_on_command(prompt: str) -> str:
+                """Called by voice_loop for each spoken command."""
+                try:
+                    rays_ui.status_set_agent_running(True)
+                    with rays_ui.orchestration_hud():
+                        rays_ui.hud_set_status("Voice Command", prompt)
+                        result = rays.agent_orchestrator.run(user_prompt=prompt)
+                    return ""   # response already printed to terminal; TTS skips it
+                except Exception as e:
+                    return f"Error: {e}"
+                finally:
+                    rays_ui.status_set_agent_running(False)
+
+            try:
+                voice_loop(
+                    on_command=_voice_on_command,
+                    require_wake=not getattr(args, "voice_no_wake", False),
+                    device_index=getattr(args, "voice_device", None),
+                    tts_voice=getattr(args, "voice_tts_voice", None),
+                )
+            finally:
+                rays.mcp_manager.shutdown()
+            sys.exit(0)
+
+        # Show banner with model + MCP info
+        try:
+            _banner_model = current_model
+        except NameError:
+            _banner_model = ""
+        rays_ui.display_banner(
+            model=_banner_model,
+            cwd=str(codebase_path),
+        )
         
         import requests
 
@@ -949,15 +1221,10 @@ def main():
         session_llm_api_key = ""
         
         if chosen_provider_label == "ollama (locally)":
-            current_config['llm']['ollama_endpoint'] = "http://localhost:11434/api/generate"
+            current_config['llm']['ollama_endpoint'] = "http://127.0.0.1:11434"
             rays_ui.print_step("Fetching local models...")
-            try:
-                resp = requests.get("http://localhost:11434/api/tags", timeout=2)
-                resp.raise_for_status()
-                models = [m['name'] for m in resp.json().get('models', [])]
-                if not models:
-                    models = ["llama3:latest", "qwen2.5-coder:latest", "mistral:latest"]
-            except Exception:
+            models = fetch_local_ollama_models("http://127.0.0.1:11434")
+            if not models:
                 rays_ui.print_warning("Could not reach local Ollama. Ensure it's running.")
                 models = ["llama3:latest", "qwen2.5-coder:latest", "mistral:latest"]
                 
@@ -1002,7 +1269,7 @@ def main():
             current_config.setdefault('embedding', {})
             # Built-in default path uses local ollama embedding model from config.
             current_config['embedding']['provider'] = "ollama"
-            current_config['embedding'].setdefault('ollama_endpoint', "http://localhost:11434/api/generate")
+            current_config['embedding'].setdefault('ollama_endpoint', "http://127.0.0.1:11434")
         else:
             provider_choice = rays_ui.select_from_menu(
                 "Select Embedding Provider",
@@ -1011,15 +1278,10 @@ def main():
             if provider_choice == "ollama":
                 current_config.setdefault('embedding', {})
                 current_config['embedding']['provider'] = "ollama"
-                current_config['embedding']['ollama_endpoint'] = "http://localhost:11434/api/generate"
+                current_config['embedding']['ollama_endpoint'] = "http://127.0.0.1:11434"
                 rays_ui.print_step("Fetching local embedding models...")
-                try:
-                    resp = requests.get("http://localhost:11434/api/tags", timeout=2)
-                    resp.raise_for_status()
-                    embedding_models = [m['name'] for m in resp.json().get('models', [])]
-                    if not embedding_models:
-                        embedding_models = [current_config.get('embedding', {}).get('model', "qwen3-embedding:4b")]
-                except Exception:
+                embedding_models = fetch_local_ollama_models("http://127.0.0.1:11434")
+                if not embedding_models:
                     rays_ui.print_warning("Could not reach local Ollama. Ensure it's running.")
                     embedding_models = [current_config.get('embedding', {}).get('model', "qwen3-embedding:4b")]
                 chosen_embedding_model = rays_ui.select_from_menu("Select Embedding Model (ollama)", embedding_models)
@@ -1067,6 +1329,25 @@ def main():
             rays.set_execution_mode("autonomous")
             execution_mode = "autonomous"
         
+        # ─── Initialize MCP and Skills ──────────────────────────
+        rays_ui.print_step("Connecting to MCP servers and auto-installing bundled skills...")
+        rays.skills_orchestrator.discover_skills()
+        rays.mcp_manager.connect_all()
+
+        # ─── Initialize status bar tracking ─────────────────────
+        import time as _time
+        rays_ui._SESSION_START_TIME = _time.time()
+        rays_ui.status_set_model(current_model)
+        try:
+            from rays_core.commands import list_commands as _list_container_commands
+            _existing_slash_cmds = {entry[0].split()[0].lower() for entry in rays_ui.SLASH_COMMANDS}
+            for _spec in _list_container_commands(gui_only=False):
+                if _spec.name not in _existing_slash_cmds:
+                    rays_ui.SLASH_COMMANDS.append((_spec.usage or _spec.name, _spec.description))
+                    _existing_slash_cmds.add(_spec.name)
+        except Exception:
+            pass
+
         # ─── Interactive Loop ───────────────────────────────────
         first_run = True
         intentional_exit = False
@@ -1081,6 +1362,9 @@ def main():
                 
                 if not user_input:
                     continue
+                
+                # Expand any squashed pasted text placeholders back into raw text
+                user_input = rays_ui.expand_pasted_text(user_input)
                 
                 # ── Slash Commands ──────────────────────────────
                 if user_input.startswith('/'):
@@ -1102,6 +1386,7 @@ def main():
                             current_model = cmd_arg.strip()
                             rays.ai_client.model = current_model
                             rays.config['llm']['model'] = current_model
+                            rays_ui.status_set_model(current_model)
                             rays_ui.print_step(f"Model switched to: {current_model}")
                         else:
                             selected = rays_ui.print_model_selector(available_models, current_model)
@@ -1109,6 +1394,7 @@ def main():
                                 current_model = selected
                                 rays.ai_client.model = selected
                                 rays.config['llm']['model'] = selected
+                                rays_ui.status_set_model(selected)
                         continue
                     
                     elif cmd == '/mode':
@@ -1125,30 +1411,113 @@ def main():
                         if not cmd_arg.strip():
                             rays_ui.print_warning("Usage: /chat <your question>")
                             continue
-                        _ = rays.run_chat_mode(
-                            user_prompt=cmd_arg.strip(),
-                            force_reindex=args.reindex if first_run else False,
-                            force_rebuild_db=args.rebuild_db if first_run else False
-                        )
+                        rays_ui.status_set_agent_running(True)
+                        try:
+                            with rays_ui.orchestration_hud():
+                                rays_ui.hud_set_status("Chat Context", cmd_arg.strip())
+                                _ = rays.run_chat_mode(
+                                    user_prompt=cmd_arg.strip(),
+                                    force_reindex=args.reindex if first_run else False,
+                                    force_rebuild_db=args.rebuild_db if first_run else False
+                                )
+                        finally:
+                            rays_ui.status_set_agent_running(False)
                         first_run = False
                         continue
                     
                     elif cmd == '/clear':
                         os.system('clear' if os.name != 'nt' else 'cls')
-                        rays_ui.display_banner()
+                        rays_ui.display_banner(model=current_model, cwd=str(codebase_path))
+                        continue
+
+                    elif cmd == '/skills':
+                        skills = getattr(rays.skills_orchestrator, '_discovered_skills', [])
+                        if not skills:
+                            rays_ui.print_info("No skills discovered yet.")
+                        else:
+                            rays_ui.print_help()
+                        continue
+
+                    elif cmd == '/bg':
+                        import threading as _threading
+                        with rays_ui._BG_LOCK:
+                            tasks = dict(rays_ui._BACKGROUND_TASKS)
+                        if not tasks:
+                            rays_ui.print_info("No background tasks running.")
+                        else:
+                            rays_ui.print_box(
+                                "Background Tasks",
+                                "\n".join(
+                                    f"  [{tid}] {desc}" 
+                                    for tid, (desc, _st) in tasks.items()
+                                ),
+                                rays_ui.C_VIOLET
+                            )
                         continue
                     
                     elif cmd == '/code':
                         if not cmd_arg.strip():
                             rays_ui.print_warning("Usage: /code <your coding request>")
                             continue
-                        results = rays.run(
-                            user_prompt=cmd_arg.strip(),
-                            force_reindex=args.reindex if first_run else False,
-                            force_rebuild_db=args.rebuild_db if first_run else False
-                        )
+                        rays_ui.status_set_agent_running(True)
+                        try:
+                            with rays_ui.orchestration_hud():
+                                rays_ui.hud_set_status("Code Pipeline", cmd_arg.strip())
+                                results = rays.run(
+                                    user_prompt=cmd_arg.strip(),
+                                    force_reindex=args.reindex if first_run else False,
+                                    force_rebuild_db=args.rebuild_db if first_run else False
+                                )
+                        finally:
+                            rays_ui.status_set_agent_running(False)
                         first_run = False
                         _save_results(results, cmd_arg.strip(), rays_dir)
+                        continue
+                    
+                    elif cmd in ('/general_conversation_start', '/gc_start', '/gc'):
+                        from rays_core.general_conversation import get_gc_manager
+                        gc_mgr = get_gc_manager(str(codebase_path))
+                        sessions = gc_mgr.start_mode()
+                        rays_ui.print_gc_mode_banner(sessions)
+                        continue
+
+                    elif cmd in ('/general_conversation_exit', '/gc_exit'):
+                        from rays_core.general_conversation import get_gc_manager
+                        gc_mgr = get_gc_manager(str(codebase_path))
+                        gc_mgr.exit_mode()
+                        rays_ui.print_gc_mode_exit()
+                        continue
+
+                    elif cmd == '/gc_list':
+                        from rays_core.general_conversation import get_gc_manager
+                        gc_mgr = get_gc_manager(str(codebase_path))
+                        sessions = gc_mgr.refresh_sessions()
+                        rays_ui.print_gc_mode_banner(sessions)
+                        continue
+
+                    elif cmd in ('/gc_connect', '/general_conversation_connect', '/gc_add'):
+                        from rays_core.general_conversation import get_gc_manager
+                        gc_mgr = get_gc_manager(str(codebase_path))
+                        target = cmd_arg.strip()
+                        if not target or target.startswith("<") or target in ("<target>", "<id>"):
+                            available = gc_mgr.session_detector.detect_all_sessions()
+                            target = rays_ui.prompt_gc_connect_interactive(available)
+                        if target:
+                            ok, detail, sess = gc_mgr.connect_session(target)
+                            rays_ui.print_gc_connect_result(ok, detail, sess)
+                            if ok:
+                                rays_ui.print_gc_mode_banner(gc_mgr.get_all_sessions())
+                        continue
+
+                    elif cmd in ('/gc_disconnect', '/general_conversation_disconnect', '/gc_remove'):
+                        from rays_core.general_conversation import get_gc_manager
+                        gc_mgr = get_gc_manager(str(codebase_path))
+                        target = cmd_arg.strip()
+                        if not target:
+                            rays_ui.print_warning("Usage: /gc_disconnect <session_id or target>")
+                        else:
+                            ok, detail = gc_mgr.disconnect_session(target)
+                            rays_ui.print_gc_connect_result(ok, detail, None)
                         continue
                     
                     elif cmd == '/git':
@@ -1161,13 +1530,96 @@ def main():
                         status = rays.agent_orchestrator.list_mcp_status()
                         rays_ui.print_box("MCP Status", status, rays_ui.C_VIOLET)
                         continue
-                    
+
+                    elif cmd == '/voice':
+                        # Single-shot voice command inline in the running session
+                        from .voice_mode import check_voice_deps, voice_prompt_once, speak, MicRecorder
+                        _ok, _missing = check_voice_deps()
+                        if not _ok:
+                            rays_ui.print_error(
+                                "Voice mode needs: " + ", ".join(_missing) +
+                                "\n  Auto-install: pip install " + " ".join(_missing)
+                            )
+                            continue
+
+                        if cmd_arg.strip().lower() == "off":
+                            rays_ui.print_step("Voice mode: off")
+                            continue
+
+                        rays_ui.print_step(
+                            "Voice mode: listening… "
+                            "(say 'Hey RAYS <command>')"
+                        )
+                        try:
+                            with MicRecorder() as _rec:
+                                _voice_cmd = voice_prompt_once(_rec, require_wake=True)
+                        except RuntimeError as _ve:
+                            rays_ui.print_error(str(_ve))
+                            continue
+
+                        if _voice_cmd:
+                            rays_ui.print_step(f"Voice command: '{_voice_cmd}'")
+                            speak("On it.")
+                            rays_ui.status_set_agent_running(True)
+                            try:
+                                rays.agent_orchestrator.run(user_prompt=_voice_cmd)
+                            finally:
+                                rays_ui.status_set_agent_running(False)
+                        else:
+                            rays_ui.print_info("No command heard — type or try again.")
+                        continue
+
+                    elif cmd == '/':
+                        rays_ui.print_help()
+                        continue
+
+                    elif __import__("rays_core.commands", fromlist=["has_command"]).has_command(cmd):
+                        from rays_core.commands import dispatch_cli_command
+                        _cmd_title, _cmd_output = dispatch_cli_command(cmd, cmd_arg, user_input, rays)
+                        rays_ui.print_box(_cmd_title, _cmd_output, rays_ui.C_VIOLET, max_lines=40)
+                        continue
+
                     else:
                         rays_ui.print_warning(f"Unknown command: {cmd}. Type /help for available commands.")
                         continue
                 
+                # ── General Conversation Mode (Universal Semantic Router & Observer) ──
+                from rays_core.general_conversation import get_gc_manager
+                gc_mgr = get_gc_manager(str(codebase_path))
+                if gc_mgr.active:
+                    rays_ui.status_set_agent_running(True)
+                    try:
+                        active_target_holder = [None]
+                        def _interim_callback(interim_obs):
+                            sess = active_target_holder[0]
+                            if sess:
+                                rays_ui.print_gc_observation_result(interim_obs, sess, is_interim=True, round_num=getattr(interim_obs, "stage", 1))
+
+                        with rays_ui.orchestration_hud():
+                            rays_ui.hud_set_status("General Conversation", "Routing prompt...")
+                            res = gc_mgr.process_prompt(user_input, rays.ai_client, on_interim_summary=_interim_callback)
+                        if not res.get("ok"):
+                            rays_ui.print_warning(res.get("error", "Failed to route prompt."))
+                        else:
+                            target_sess = res["target_session"]
+                            active_target_holder[0] = target_sess
+                            decision = res["decision"]
+                            resolved_prompt = res["resolved_prompt"]
+                            cited_files = res.get("cited_files", [])
+                            obs = res.get("observation")
+                            rays_ui.print_gc_route_dispatched(decision, target_sess, resolved_prompt, cited_files)
+                            if obs:
+                                rays_ui.print_gc_observation_result(obs, target_sess, is_interim=False)
+                    finally:
+                        rays_ui.status_set_agent_running(False)
+                    continue
+
                 # ── Agent orchestrator (skills + MCP); use /code for coding pipeline ──
-                rays.agent_orchestrator.run(user_prompt=user_input)
+                rays_ui.status_set_agent_running(True)
+                try:
+                    rays.agent_orchestrator.run(user_prompt=user_input)
+                finally:
+                    rays_ui.status_set_agent_running(False)
                 first_run = False
                 
             except KeyboardInterrupt:

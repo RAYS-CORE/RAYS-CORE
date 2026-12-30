@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeImage, shell, session } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, Menu, nativeImage, shell, session, systemPreferences } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
@@ -9,6 +9,33 @@ const { pathToFileURL } = require("node:url");
 
 const isDev = !app.isPackaged;
 const STUDIO_DEV_URL = process.env.RAYS_STUDIO_URL || "http://127.0.0.1:8080";
+
+// ── Linux / OS audio + Web Speech API enablement ─────────────────────────────
+// On Linux, Chromium disables Web Speech API and may block mic by default.
+// These flags must be set BEFORE app 'ready' fires.
+// Enable Web Speech API + Audio Service
+app.commandLine.appendSwitch("enable-features", "WebSpeechAPI,SpeechRecognition,AudioServiceOutOfProcess");
+
+if (process.platform === "linux") {
+  app.commandLine.appendSwitch("enable-features", "WebSpeechAPI,SpeechRecognition,AudioServiceOutOfProcess,WebRtcPipeWireCapturer");
+  app.commandLine.appendSwitch("enable-webrtc-pipewire-capturer");
+  // Allow mic access without triggering an extra OS permission dialog in Electron
+  app.commandLine.appendSwitch("use-fake-ui-for-media-stream");
+  // Allow getUserMedia on http://127.0.0.1 in dev mode (insecure origin workaround)
+  app.commandLine.appendSwitch("unsafely-treat-insecure-origin-as-secure", "http://127.0.0.1:8080");
+  app.commandLine.appendSwitch("allow-running-insecure-content");
+}
+
+// Allow auto-play of TTS audio without requiring prior user gesture
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+
+
+process.on("uncaughtException", (err) => {
+  console.warn("[Electron main uncaughtException]", err);
+});
+process.on("unhandledRejection", (reason) => {
+  console.warn("[Electron main unhandledRejection]", reason);
+});
 
 function readBundledInstallEpoch() {
   try {
@@ -31,7 +58,15 @@ async function ensureFreshUserData(installEpoch) {
   } catch {
     // first launch or missing marker
   }
-  if (stored === installEpoch) return;
+  if (stored === installEpoch) {
+    if (isDev) {
+      console.log("RAYS Studio: Dev mode detected, forcing cache and storage clear...");
+      const defaultSession = session.defaultSession;
+      await defaultSession.clearStorageData();
+      await defaultSession.clearCache();
+    }
+    return;
+  }
   const defaultSession = session.defaultSession;
   await defaultSession.clearStorageData();
   await defaultSession.clearCache();
@@ -357,6 +392,38 @@ function bundledBridgeBinary() {
   return path.join(process.resourcesPath, "backend", name);
 }
 
+/**
+ * Resolve the best Python executable for dev mode.
+ * Priority:
+ *   1. RAYS_VENV_PYTHON env var (explicit override)
+ *   2. .venv inside the repo root (created by pip install -e .)
+ *   3. System python3 / python as last resort
+ */
+function devPythonPath() {
+  // Explicit override
+  if (process.env.RAYS_VENV_PYTHON && fs.existsSync(process.env.RAYS_VENV_PYTHON)) {
+    return process.env.RAYS_VENV_PYTHON;
+  }
+  const root = repoRoot();
+  const isWin = process.platform === "win32";
+  // Walk up from desktop/../.. (= RAYS-Studio) to find the repo .venv
+  const candidates = [
+    // RAYS-Studio/../../.venv  →  RAYS/.venv
+    path.join(root, "..", "..", ".venv", isWin ? "Scripts/python.exe" : "bin/python"),
+    // RAYS-Studio/.venv
+    path.join(root, ".venv", isWin ? "Scripts/python.exe" : "bin/python"),
+    // pipx / system fallbacks
+    isWin ? "python" : "python3",
+    "python",
+  ];
+  for (const c of candidates) {
+    if (path.isAbsolute(c) ? fs.existsSync(c) : true) {
+      return c;
+    }
+  }
+  return isWin ? "python" : "python3";
+}
+
 function bridgeLaunchConfig() {
   // Packaged app: self-contained backend (PyInstaller), no pipx / system Python required.
   if (app.isPackaged) {
@@ -380,10 +447,11 @@ function bridgeLaunchConfig() {
     };
   }
 
-  // Development: use repo source + local Python
+  // Development: use repo source + venv Python
   const root = repoRoot();
+  const raysRoot = path.resolve(root, "..", "..");
   return {
-    command: pythonCommand(),
+    command: devPythonPath(),
     argsPrefix: ["-m", "rays_bridge.ws_bridge"],
     cwd: root,
     env: {
@@ -393,10 +461,10 @@ function bridgeLaunchConfig() {
       PYTHONIOENCODING: "utf-8",
       PYTHONUTF8: "1",
       PYTHONPATH: [
+        path.join(raysRoot, "src"),
+        path.join(root, "bridge/src"),
         path.join(root, "src"),
         path.resolve(root, "../../src"),
-        path.resolve(root, "../.."),
-        path.join(root, "bridge/src"),
         process.env.PYTHONPATH || "",
       ]
         .filter(Boolean)
@@ -404,6 +472,7 @@ function bridgeLaunchConfig() {
     },
   };
 }
+
 
 function resolvePackagedStudioIndex() {
   const candidates = [
@@ -465,6 +534,7 @@ function createWindow(options = {}) {
       contextIsolation: true,
       nodeIntegration: false,
       webSecurity: false,
+      allowRunningInsecureContent: true,
     },
   });
 
@@ -493,39 +563,98 @@ function createWindow(options = {}) {
   }
 
   mainWindow = win;
+
+  win.once("ready-to-show", async () => {
+    if (process.platform === "darwin" && typeof systemPreferences.askForMediaAccess === "function") {
+      try {
+        const status = systemPreferences.getMediaAccessStatus ? systemPreferences.getMediaAccessStatus("microphone") : "unknown";
+        if (status === "not-determined") {
+          await systemPreferences.askForMediaAccess("microphone");
+        }
+      } catch (err) {
+        console.warn("[macOS Mic Permission] ready-to-show check error:", err);
+      }
+    }
+  });
+
   return win;
 }
 
 let proxyServerProcess = null;
 
 app.whenReady().then(async () => {
+  // Request microphone permissions on macOS
+  if (process.platform === "darwin" && typeof systemPreferences.askForMediaAccess === "function") {
+    try {
+      const status = systemPreferences.getMediaAccessStatus ? systemPreferences.getMediaAccessStatus("microphone") : "unknown";
+      console.log("[macOS Mic Permission] Startup status:", status);
+      if (status === "not-determined") {
+        const granted = await systemPreferences.askForMediaAccess("microphone");
+        console.log("[macOS Mic Permission] Startup askForMediaAccess result:", granted);
+      }
+    } catch (err) {
+      console.warn("Could not request microphone access on startup:", err);
+    }
+  }
+
+  // Allow ALL permissions automatically — required for mic access (Hey RAYS, voice recording)
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    // Grant everything: media, microphone, audioCapture, notifications, midi, etc.
+    callback(true);
+  });
+
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+    // Always report permissions as granted so getUserMedia / Web Speech API work
+    return true;
+  });
+
+  if (typeof session.defaultSession.setDevicePermissionHandler === "function") {
+    session.defaultSession.setDevicePermissionHandler(() => true);
+  }
+
   const installEpoch = readBundledInstallEpoch();
   await ensureFreshUserData(installEpoch);
   buildApplicationMenu();
   createWindow();
   
-  // Auto-start rayspy proxy server
+  // Auto-start rayspy proxy server (optional)
   try {
     const isWin = process.platform === "win32";
     const nodeBinary = isWin ? "node.exe" : "node";
-    const nodePath = app.isPackaged
-      ? path.join(process.resourcesPath, "node", nodeBinary)
-      : nodeBinary;
+    let nodePath = nodeBinary;
+    if (app.isPackaged) {
+      const bundledNode = path.join(process.resourcesPath, "node", nodeBinary);
+      if (fs.existsSync(bundledNode)) {
+        nodePath = bundledNode;
+      } else {
+        nodePath = resolveExecutable(nodeBinary) || "node";
+      }
+    } else {
+      nodePath = resolveExecutable(nodeBinary) || "node";
+    }
+
     const rayspyDir = app.isPackaged
       ? path.join(process.resourcesPath, "rayspy")
       : path.join(repoRoot(), "examples/skills/rayspy");
       
     const proxyScript = path.join(rayspyDir, "proxy-server.mjs");
-    if (fs.existsSync(proxyScript)) {
-      proxyServerProcess = spawn(nodePath, [proxyScript], {
-        cwd: rayspyDir,
-        env: process.env,
-        stdio: "ignore",
-        windowsHide: true
-      });
+    if (fs.existsSync(proxyScript) && nodePath) {
+      try {
+        proxyServerProcess = spawn(nodePath, [proxyScript], {
+          cwd: rayspyDir,
+          env: { ...process.env, PATH: shellPathEnv() },
+          stdio: "ignore",
+          windowsHide: true
+        });
+        proxyServerProcess.on("error", (err) => {
+          console.warn("Rayspy proxy server error (non-fatal):", err.message);
+        });
+      } catch (spawnErr) {
+        console.warn("Could not spawn rayspy proxy server:", spawnErr.message);
+      }
     }
   } catch (err) {
-    console.error("Failed to start rayspy proxy:", err);
+    console.warn("Failed to start rayspy proxy:", err.message);
   }
 
   app.on("activate", () => {
@@ -550,6 +679,49 @@ app.on("window-all-closed", () => {
 });
 
 ipcMain.handle("rays:get-install-epoch", () => ({ epoch: readBundledInstallEpoch() }));
+
+ipcMain.handle("rays:request-microphone-access", async () => {
+  if (process.platform === "darwin" && typeof systemPreferences.askForMediaAccess === "function") {
+    try {
+      const granted = await systemPreferences.askForMediaAccess("microphone");
+      console.log("[macOS Mic Permission] askForMediaAccess result:", granted);
+      return Boolean(granted);
+    } catch (err) {
+      console.warn("[macOS Mic Permission Error]:", err);
+      return false;
+    }
+  }
+  return true;
+});
+
+ipcMain.handle("rays:get-microphone-status", async () => {
+  if (process.platform === "darwin" && typeof systemPreferences.getMediaAccessStatus === "function") {
+    try {
+      return systemPreferences.getMediaAccessStatus("microphone");
+    } catch (err) {
+      console.warn("[macOS Mic Status Error]:", err);
+      return "unknown";
+    }
+  }
+  return "granted";
+});
+
+ipcMain.handle("rays:save-image", async (event, { base64 }) => {
+  const result = await dialog.showSaveDialog({
+    title: "Save Generated Image",
+    defaultPath: "generated_image.png",
+    filters: [{ name: "Images", extensions: ["png"] }]
+  });
+  if (result.canceled || !result.filePath) return false;
+  try {
+    const base64Data = base64.replace(/^data:image\/png;base64,/, "");
+    require('fs').writeFileSync(result.filePath, base64Data, 'base64');
+    return true;
+  } catch (err) {
+    console.error("Failed to save image:", err);
+    return false;
+  }
+});
 
 ipcMain.handle("rays:select-folder", async () => {
   const result = await dialog.showOpenDialog({
@@ -649,10 +821,7 @@ try:
 except Exception as e:
     print("Error parsing docx: " + str(e))
 `;
-      const isWin = process.platform === "win32";
-      const pythonPath = app.isPackaged 
-        ? path.join(process.resourcesPath, "bundle-venv", isWin ? "Scripts" : "bin", isWin ? "python.exe" : "python")
-        : (isWin ? "python" : "python3");
+      const { pythonPath } = getPythonRuntime();
       const proc = require("node:child_process").spawnSync(pythonPath, ["-c", pythonScript, resolvedPath], { encoding: "utf8" });
       const output = proc.stdout || proc.stderr;
       return { content: output };
@@ -768,6 +937,10 @@ ipcMain.handle("rays:daemon-start", async () => {
       cwd: os.homedir(),
       env: { ...process.env, PATH: shellPathEnv() }
     });
+    daemonProcess.on("error", (err) => {
+      console.warn("Daemon process spawn error:", err.message);
+      daemonProcess = null;
+    });
     daemonProcess.on("exit", () => {
       daemonProcess = null;
     });
@@ -876,4 +1049,428 @@ ipcMain.handle("rays:install-skill", async (_event, { scope, workspaceRoot, sour
 
 ipcMain.handle("rays:list-skills", async (_event, { workspaceRoot }) => {
   return listSkillsForWorkspace(workspaceRoot || null);
+});
+
+ipcMain.handle("rays:route-general-prompt", async (_event, { prompt, workspaceRoot }) => {
+  const pythonScript = `
+import sys, json, os
+workspace = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else os.getcwd()
+prompt_text = sys.argv[2] if len(sys.argv) > 2 else ""
+
+try:
+    from rays_core.general_conversation import get_gc_manager
+    mgr = get_gc_manager(workspace)
+    res = mgr.process_prompt(prompt_text, ai_client=None)
+    out = {
+        "ok": res.get("ok", False),
+        "target_session": res.get("target_session").session_id if res.get("target_session") else "None",
+        "agent_name": res.get("target_session").session_name if res.get("target_session") else "Agent",
+        "answer": res.get("observation").full_output if res.get("observation") else "",
+        "error": res.get("error", "")
+    }
+except Exception as e:
+    out = {
+        "ok": False,
+        "target_session": "None",
+        "agent_name": "Agent",
+        "answer": "",
+        "error": str(e)
+    }
+print("JSON_START" + json.dumps(out) + "JSON_END")
+`;
+
+  return await new Promise((resolve) => {
+    const launch = resolveBridgeLaunch(workspaceRoot || os.homedir());
+    const { pythonPath } = getPythonRuntime(workspaceRoot);
+
+    const env = { ...process.env, ...launch.env };
+    const proc = spawn(pythonPath, ["-c", pythonScript, workspaceRoot || os.homedir(), prompt || ""], {
+      env,
+      cwd: workspaceRoot || os.homedir()
+    });
+
+    let output = "";
+    proc.stdout.on("data", (d) => {
+      output += d.toString("utf8");
+    });
+    proc.stderr.on("data", (d) => {
+      console.warn("[GC route stderr]", d.toString("utf8"));
+    });
+
+    proc.on("close", (code) => {
+      const match = output.match(/JSON_START([\s\S]*?)JSON_END/);
+      if (match) {
+        try {
+          resolve(JSON.parse(match[1]));
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      resolve({
+        ok: false,
+        error: output || `Process exited with code ${code}`,
+        answer: ""
+      });
+    });
+  });
+});
+
+ipcMain.handle("rays:list-connected-agents", async (_event, { workspaceRoot }) => {
+  const pythonScript = `
+import sys, json, os
+workspace = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else os.getcwd()
+
+try:
+    from rays_core.general_conversation import get_gc_manager
+    mgr = get_gc_manager(workspace)
+    sessions = mgr.list_sessions()
+    out = [
+        {
+            "id": s.session_id,
+            "name": s.session_name,
+            "cwd": s.working_dir,
+            "terminal": s.terminal_type,
+            "last_activity": s.last_activity
+        }
+        for s in sessions
+    ]
+except Exception as e:
+    out = []
+print("JSON_START" + json.dumps(out) + "JSON_END")
+`;
+
+  return await new Promise((resolve) => {
+    const launch = resolveBridgeLaunch(workspaceRoot || os.homedir());
+    const { pythonPath } = getPythonRuntime(workspaceRoot);
+
+    const env = { ...process.env, ...launch.env };
+    const proc = spawn(pythonPath, ["-c", pythonScript, workspaceRoot || os.homedir()], {
+      env,
+      cwd: workspaceRoot || os.homedir()
+    });
+
+    let output = "";
+    proc.stdout.on("data", (d) => {
+      output += d.toString("utf8");
+    });
+
+    proc.on("close", () => {
+      const match = output.match(/JSON_START([\s\S]*?)JSON_END/);
+      if (match) {
+        try {
+          resolve(JSON.parse(match[1]));
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      resolve([]);
+    });
+  });
+});
+
+let _cachedPythonPath = null;
+
+function resolveBestPythonPath() {
+  if (_cachedPythonPath && (path.isAbsolute(_cachedPythonPath) ? fs.existsSync(_cachedPythonPath) : true)) {
+    return _cachedPythonPath;
+  }
+
+  const isWin = process.platform === "win32";
+  const projectRoot = path.resolve(__dirname, "../../../..");
+  const repoVenvPython = path.join(projectRoot, ".venv", isWin ? "Scripts/python.exe" : "bin/python");
+  const home = os.homedir();
+
+  // Explicit env overrides
+  if (process.env.RAYS_PYTHON && fs.existsSync(process.env.RAYS_PYTHON)) {
+    _cachedPythonPath = process.env.RAYS_PYTHON;
+    return _cachedPythonPath;
+  }
+  if (process.env.PYTHON && fs.existsSync(process.env.PYTHON)) {
+    _cachedPythonPath = process.env.PYTHON;
+    return _cachedPythonPath;
+  }
+
+  // Packaged app bundle venv if present
+  if (app.isPackaged) {
+    const bundleVenv = path.join(
+      process.resourcesPath,
+      "bundle-venv",
+      isWin ? "Scripts" : "bin",
+      isWin ? "python.exe" : "python"
+    );
+    if (fs.existsSync(bundleVenv)) {
+      _cachedPythonPath = bundleVenv;
+      return _cachedPythonPath;
+    }
+  }
+
+  // Active dev repo venv if present
+  if (fs.existsSync(repoVenvPython)) {
+    _cachedPythonPath = repoVenvPython;
+    return _cachedPythonPath;
+  }
+
+  const resolvedSysPy = resolveExecutable(isWin ? "python.exe" : "python3");
+
+  const candidates = [
+    resolvedSysPy,
+    ...(!isWin && process.platform === "darwin" ? [
+      "/opt/anaconda3/bin/python3",
+      path.join(home, "anaconda3/bin/python3"),
+      path.join(home, "miniconda3/bin/python3"),
+      path.join(home, "opt/anaconda3/bin/python3"),
+      "/opt/homebrew/bin/python3",
+      "/usr/local/bin/python3",
+      "/usr/bin/python3",
+    ] : []),
+    ...(!isWin && process.platform === "linux" ? [
+      "/usr/bin/python3",
+      "/usr/local/bin/python3",
+      path.join(home, "miniconda3/bin/python3"),
+      path.join(home, "anaconda3/bin/python3"),
+      "/usr/bin/python",
+    ] : []),
+    ...(isWin ? [
+      path.join(process.env.LOCALAPPDATA || "", "Programs", "Python", "Python312", "python.exe"),
+      path.join(process.env.LOCALAPPDATA || "", "Programs", "Python", "Python311", "python.exe"),
+      path.join(home, "AppData", "Local", "Programs", "Python", "Python312", "python.exe"),
+      path.join(home, "anaconda3", "python.exe"),
+      path.join(home, "miniconda3", "python.exe"),
+      "python.exe",
+    ] : []),
+    "python3",
+    "python",
+  ].filter(Boolean);
+
+  const { spawnSync } = require("node:child_process");
+
+  // First pass: find a python interpreter that has speech_recognition installed
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (candidate.includes("/") || candidate.includes("\\") || candidate.includes(".exe")) {
+      if (!fs.existsSync(candidate)) continue;
+    }
+    try {
+      const probe = spawnSync(candidate, ["-c", "import speech_recognition"], {
+        timeout: 1500,
+        encoding: "utf8",
+        env: { ...process.env, PATH: shellPathEnv() },
+      });
+      if (probe.status === 0) {
+        console.log("[Python Runtime] Selected capable Python (speech_recognition verified):", candidate);
+        _cachedPythonPath = candidate;
+        return _cachedPythonPath;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Second pass: fallback to any working Python interpreter
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (candidate.includes("/") || candidate.includes("\\") || candidate.includes(".exe")) {
+      if (!fs.existsSync(candidate)) continue;
+    }
+    try {
+      const probe = spawnSync(candidate, ["-c", "import sys; print(sys.version)"], {
+        timeout: 1500,
+        encoding: "utf8",
+        env: { ...process.env, PATH: shellPathEnv() },
+      });
+      if (probe.status === 0) {
+        console.log("[Python Runtime] Selected fallback Python:", candidate);
+        _cachedPythonPath = candidate;
+        return _cachedPythonPath;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  _cachedPythonPath = isWin ? "python" : "python3";
+  return _cachedPythonPath;
+}
+
+function getPythonRuntime(workspaceRoot = null) {
+  const isWin = process.platform === "win32";
+  const projectRoot = path.resolve(__dirname, "../../../..");
+
+  let srcPath = path.join(projectRoot, "src");
+  if (app.isPackaged) {
+    const packagedSrc = path.join(process.resourcesPath, "src");
+    if (fs.existsSync(packagedSrc)) {
+      srcPath = packagedSrc;
+    }
+  }
+
+  const selectedPython = resolveBestPythonPath();
+
+  const extraPaths = isWin
+    ? []
+    : process.platform === "darwin"
+      ? ["/opt/anaconda3/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+      : ["/usr/bin", "/usr/local/bin"];
+
+  const envPath = [
+    ...extraPaths,
+    process.env.PATH || "",
+  ].filter(Boolean).join(isWin ? ";" : ":");
+
+  const pyPathSep = isWin ? ";" : ":";
+
+  const env = {
+    ...process.env,
+    PATH: envPath,
+    PYTHONPATH: `${srcPath}${pyPathSep}${workspaceRoot || ""}${pyPathSep}${process.env.PYTHONPATH || ""}`,
+    PYTHONUTF8: "1",
+  };
+
+  return { pythonPath: selectedPython, env, projectRoot, srcPath };
+}
+
+ipcMain.handle("rays:transcribe-audio", async (_event, { audioBase64, mimeType, provider }) => {
+  const { pythonPath, env, srcPath } = getPythonRuntime();
+
+  const pythonScript = `
+import sys, json, os
+
+sys.path.insert(0, ${JSON.stringify(srcPath)})
+
+try:
+    data = sys.stdin.read().strip()
+    m_type = sys.argv[1] if len(sys.argv) > 1 else "audio/webm"
+    p_provider = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] != "" else None
+    from rays_core.voice_transcriber import transcribe_audio_base64
+    res = transcribe_audio_base64(data, m_type, provider=p_provider)
+except Exception as e:
+    res = {"success": False, "transcript": "", "error": str(e)}
+
+print("JSON_START" + json.dumps(res) + "JSON_END")
+`;
+
+  return await new Promise((resolve) => {
+    const proc = spawn(pythonPath, ["-c", pythonScript, mimeType || "audio/webm", provider || ""], {
+      env,
+      cwd: os.homedir(),
+    });
+
+    let output = "";
+    proc.stdout.on("data", (d) => {
+      output += d.toString("utf8");
+    });
+    proc.stderr.on("data", (d) => {
+      console.warn("Python STT stderr:", d.toString("utf8"));
+    });
+
+    proc.on("close", () => {
+      const match = output.match(/JSON_START([\s\S]*?)JSON_END/);
+      if (match) {
+        try {
+          resolve(JSON.parse(match[1]));
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      resolve({ success: false, transcript: "", error: output || "Failed to transcribe audio" });
+    });
+
+    proc.stdin.write(audioBase64 || "");
+    proc.stdin.end();
+  });
+});
+
+ipcMain.handle("rays:synthesize-speech", async (_event, { text, provider, voice, speed }) => {
+  const { pythonPath, env, srcPath } = getPythonRuntime();
+
+  const pythonScript = `
+import sys, json, traceback
+sys.path.insert(0, ${JSON.stringify(srcPath)})
+try:
+    data = sys.stdin.buffer.read().decode("utf-8").strip()
+    params = json.loads(data) if data else {}
+    from rays_core.voice_tts import synthesize_speech
+    res = synthesize_speech(
+        params.get("text", ""),
+        provider=params.get("provider"),
+        voice=params.get("voice"),
+        speed=float(params.get("speed", 1.0)),
+    )
+except Exception as e:
+    res = {"success": False, "audioBase64": "", "mimeType": "audio/mpeg", "provider": "", "error": str(e), "traceback": traceback.format_exc()}
+print("JSON_START" + json.dumps(res) + "JSON_END")
+`;
+
+  return await new Promise((resolve) => {
+    const proc = spawn(pythonPath, ["-c", pythonScript], {
+      env,
+      cwd: os.homedir(),
+    });
+
+    let output = "";
+    proc.stdout.on("data", (d) => { output += d.toString("utf8"); });
+    proc.stderr.on("data", (d) => { console.warn("[Electron TTS]", d.toString("utf8").trim()); });
+
+    let closed = false;
+    const timer = setTimeout(() => {
+      if (!closed) {
+        closed = true;
+        try { proc.kill(); } catch {}
+        resolve({ success: false, audioBase64: "", error: "TTS timeout (30s)" });
+      }
+    }, 30000);
+
+    proc.on("error", (err) => {
+      if (closed) return; closed = true; clearTimeout(timer);
+      resolve({ success: false, audioBase64: "", error: `Python error: ${String(err)}` });
+    });
+
+    proc.on("close", () => {
+      if (closed) return; closed = true; clearTimeout(timer);
+      const match = output.match(/JSON_START([\s\S]*?)JSON_END/);
+      if (match) {
+        try { resolve(JSON.parse(match[1])); return; } catch {}
+      }
+      resolve({ success: false, audioBase64: "", error: output || "TTS failed" });
+    });
+
+    try {
+      proc.stdin.write(JSON.stringify({ text, provider, voice, speed }));
+      proc.stdin.end();
+    } catch { /* ignore EPIPE */ }
+  });
+});
+
+ipcMain.handle("rays:list-voices", async () => {
+  const { pythonPath, env, srcPath } = getPythonRuntime();
+
+  const pythonScript = `
+import sys, json
+sys.path.insert(0, ${JSON.stringify(srcPath)})
+try:
+    from rays_core.voice_tts import list_edge_voices
+    res = list_edge_voices()
+except Exception as e:
+    res = {"success": False, "voices": [], "error": str(e)}
+print("JSON_START" + json.dumps(res) + "JSON_END")
+`;
+
+  return await new Promise((resolve) => {
+    const proc = spawn(pythonPath, ["-c", pythonScript], { env, cwd: os.homedir() });
+    let output = "";
+    proc.stdout.on("data", (d) => { output += d.toString("utf8"); });
+    proc.stderr.on("data", (d) => { console.warn("[Electron Voices]", d.toString("utf8").trim()); });
+    
+    proc.on("close", () => {
+      const match = output.match(/JSON_START([\s\S]*?)JSON_END/);
+      if (match) {
+        try { resolve(JSON.parse(match[1])); return; } catch {}
+      }
+      resolve({ success: false, voices: [], error: "Failed" });
+    });
+    proc.on("error", () => resolve({ success: false, voices: [], error: "Python not found" }));
+  });
 });
