@@ -648,6 +648,14 @@ def run_doctor():
     import requests
     import sys
     from pathlib import Path
+    import shutil
+    import socket
+
+    try:
+        from .mcp_health import blender_recovery_hint, is_mcp_backend_error
+    except ImportError:
+        from rays_core.mcp_health import blender_recovery_hint, is_mcp_backend_error
+
 
     print("\n--- RAYS-CORE Doctor Check ---")
 
@@ -694,19 +702,34 @@ def run_doctor():
         except Exception as exc:
             print(f"[FAIL] config.yaml error ({exc}) — Fix: Install PyYAML ('pip install pyyaml') and check YAML syntax.")
 
-    # 5. MCP config (~/.rays/mcp.json)
+    # 5. MCP config & backend health
     mcp_path = Path.home() / ".rays" / "mcp.json"
     if not mcp_path.exists():
-        print(f"[FAIL] {mcp_path} not found — Fix: Create ~/.rays/mcp.json if you want to use MCP tools.")
+        print(f"[FAIL] {mcp_path} not found - Fix: Create ~/.rays/mcp.json if you want to use MCP tools.")
     else:
         try:
-            with mcp_path.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-            print(f"[PASS] MCP config loaded ({len(data)} top-level entries)")
-        except Exception as exc:
-            print(f"[FAIL] MCP config invalid ({exc}) — Fix: Fix JSON formatting in ~/.rays/mcp.json.")
+            mcp_cfg = json.loads(mcp_path.read_text(encoding="utf-8"))
+            servers = mcp_cfg.get("mcpServers", {})
+            if not servers:
+                print(f"[PASS] {mcp_path} loaded (no MCP servers configured)")
+            else:
+                for name, cfg in servers.items():
+                    cmd = cfg.get("command")
+                    if cmd and not shutil.which(cmd):
+                        print(f"[FAIL] MCP '{name}': command '{cmd}' not found - Fix: Install '{cmd}' or add it to PATH.")
+                    else:
+                        print(f"[PASS] MCP '{name}': command '{cmd or 'n/a'}' looks available")
 
-    print("------------------------------\n")
+                    if "blender" in name.lower():
+                        try:
+                            with socket.create_connection(("127.0.0.1", 9876), timeout=1):
+                                print("[PASS] Blender MCP backend reachable on localhost:9876")
+                        except OSError as exc:
+                            if is_mcp_backend_error(name, f"Error: could not connect - {exc}"):
+                                print(f"[FAIL] {blender_recovery_hint()}")
+        except Exception as exc:
+            print(f"[FAIL] Could not read {mcp_path}: {exc} - Fix: Check JSON syntax in ~/.rays/mcp.json.")
+
 
 
 def main():
