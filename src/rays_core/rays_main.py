@@ -641,6 +641,74 @@ class RAYS:
 
         return complete_analysis
 
+def run_doctor():
+    """Run quick local health checks for RAYS-CORE."""
+    import json
+    import os
+    import requests
+    import sys
+    from pathlib import Path
+
+    print("\n--- RAYS-CORE Doctor Check ---")
+
+    # 1. Python version
+    v = sys.version_info
+    if v >= (3, 10):
+        print(f"[PASS] Python version: {v.major}.{v.minor}.{v.micro}")
+    else:
+        print(f"[FAIL] Python version: {v.major}.{v.minor}.{v.micro} — Fix: Upgrade to Python 3.10 or newer.")
+
+    # 2. API keys (checks common cloud providers)
+    gemini_key = os.getenv("GEMINI_API_KEY")
+    openai_key = os.getenv("OPENAI_API_KEY")
+    if gemini_key or openai_key:
+        found = []
+        if gemini_key:
+            found.append("GEMINI_API_KEY")
+        if openai_key:
+            found.append("OPENAI_API_KEY")
+        print(f"[PASS] API key(s) found: {', '.join(found)}")
+    else:
+        print("[FAIL] No cloud API keys found — Fix: Set GEMINI_API_KEY or OPENAI_API_KEY in your environment.")
+
+    # 3. Ollama on port 11434
+    try:
+        resp = requests.get("http://localhost:11434/api/tags", timeout=2)
+        if resp.ok:
+            print("[PASS] Ollama is running on localhost:11434")
+        else:
+            print(f"[FAIL] Ollama returned status {resp.status_code} — Fix: Restart Ollama and check port 11434.")
+    except Exception:
+        print("[FAIL] Could not reach Ollama on localhost:11434 — Fix: Run 'ollama serve' or open the Ollama app.")
+
+    # 4. config.yaml
+    config_path = Path("config.yaml")
+    if not config_path.exists():
+        print("[FAIL] config.yaml not found — Fix: Run /doctor from the RAYS-CORE root folder or restore config.yaml.")
+    else:
+        try:
+            import yaml
+            with config_path.open("r", encoding="utf-8") as f:
+                yaml.safe_load(f)
+            print("[PASS] config.yaml is present and readable")
+        except Exception as exc:
+            print(f"[FAIL] config.yaml error ({exc}) — Fix: Install PyYAML ('pip install pyyaml') and check YAML syntax.")
+
+    # 5. MCP config (~/.rays/mcp.json)
+    mcp_path = Path.home() / ".rays" / "mcp.json"
+    if not mcp_path.exists():
+        print(f"[FAIL] {mcp_path} not found — Fix: Create ~/.rays/mcp.json if you want to use MCP tools.")
+    else:
+        try:
+            with mcp_path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            print(f"[PASS] MCP config loaded ({len(data)} top-level entries)")
+        except Exception as exc:
+            print(f"[FAIL] MCP config invalid ({exc}) — Fix: Fix JSON formatting in ~/.rays/mcp.json.")
+
+    print("------------------------------\n")
+
+
 def main():
     """
     Command-line interface for RAYS development assistant.
@@ -1096,6 +1164,11 @@ def main():
                     elif cmd == '/help':
                         rays_ui.print_help()
                         continue
+                    
+                    elif cmd in ('/doctor', '/checkup'):
+                        run_doctor()
+                        continue
+
                     
                     elif cmd == '/model':
                         if cmd_arg:
